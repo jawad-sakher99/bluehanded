@@ -6,6 +6,7 @@ Detection and Localization of Unauthorized Wireless Devices.
 
 Blue-Handed is an anti-cheat system for exam halls. ESP32 nodes passively scan Bluetooth Low Energy (BLE) signals, and a Raspberry Pi estimates the location of suspicious devices and alerts the proctor on a web dashboard.
 
+
 ## Team
 
 - Yanal Al-Qudah
