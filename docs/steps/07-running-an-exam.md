@@ -6,9 +6,9 @@
 ## Before the exam (admin, 20 minutes before)
 
 1. Charge all node power banks the night before.
-2. Power on the router, then the Raspberry Pi. Wait 1 minute.
+2. Check the central ESP32 is plugged into the Pi's USB port. Turn on the phone hotspot (or be in range of the Wi-Fi the Pi knows), then power on the Raspberry Pi. Wait 1 minute.
 3. Power on and mount the nodes at their marked positions.
-4. Log in at `http://<pi-ip>:5000` as admin.
+4. Connect your laptop to the same hotspot or Wi-Fi and log in at `http://bluehanded.local:5000` (or `http://<pi-ip>:5000`) as admin.
 5. **Admin → Exam sessions → Start new session**, name it (course, hall, date). This separates the logs of each exam.
 6. Dashboard → **Nodes** panel: every node **online**, "x s ago" under 10 s.
 7. Admin → **Whitelist**: add the invigilators' devices if they must keep Bluetooth on. Easiest: ask invigilators to turn Bluetooth off.

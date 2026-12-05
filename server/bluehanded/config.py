@@ -10,15 +10,10 @@ from pathlib import Path
 
 DEFAULTS: dict = {
     "database": {"path": "bluehanded.db"},
-    "mqtt": {
+    "serial": {
         "enabled": True,
-        "host": "localhost",
-        "port": 1883,
-        "username": "",
-        "password": "",
-        "tls_ca": "",  # path to CA certificate; enables TLS when set
-        "topic_prefix": "blue-handed",
-        "client_id": "bluehanded-server",
+        "port": "/dev/ttyUSB0",  # the central ESP32 (see /dev/serial/by-id/ for a stable name)
+        "baud": 115200,
     },
     "web": {"host": "0.0.0.0", "port": 5000, "secret_key": ""},
     "room": {"name": "Exam Hall", "width": 12.0, "height": 8.0},

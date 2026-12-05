@@ -1,14 +1,12 @@
 """Simulate ESP32 nodes and BLE devices so the whole system can run without hardware.
 
 Each simulated node produces the same JSON scan batches as the real firmware,
-using the path loss model plus Gaussian noise. Batches go either straight into
-the engine (`serve --simulate`) or to an MQTT broker (`simulate` command), which
-also exercises Mosquitto and the MQTT ingest path.
+using the path loss model plus Gaussian noise. Batches go straight into the
+engine (`serve --simulate`).
 """
 
 from __future__ import annotations
 
-import json
 import math
 import random
 import threading
@@ -137,36 +135,3 @@ class Simulator:
 
     def stop(self) -> None:
         self._stop.set()
-
-
-def run_over_mqtt(cfg: dict, room: dict, nodes: list[dict], scan_seconds: float = 3.0) -> None:
-    """Publish simulated scans to the MQTT broker, exactly like real nodes."""
-    import paho.mqtt.client as mqtt
-
-    prefix = cfg["topic_prefix"].rstrip("/")
-    client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="bluehanded-simulator")
-    if cfg.get("username"):
-        client.username_pw_set(cfg["username"], cfg.get("password") or None)
-    if cfg.get("tls_ca"):
-        client.tls_set(ca_certs=cfg["tls_ca"])
-    client.connect(cfg["host"], int(cfg["port"]))
-    client.loop_start()
-    sim = Simulator(nodes, default_scenario(room["width"], room["height"]), room["width"], room["height"],
-                    scan_seconds=scan_seconds)
-
-    def pub(node_id, payload):
-        client.publish(f"{prefix}/scan/{node_id}", json.dumps(payload))
-
-    def status(node_id, payload):
-        client.publish(f"{prefix}/status/{node_id}", json.dumps(payload), retain=True)
-
-    print(f"Simulating {len(nodes)} nodes -> mqtt://{cfg['host']}:{cfg['port']} (Ctrl+C to stop)")
-    try:
-        sim.run(pub, status)
-    except KeyboardInterrupt:
-        pass
-    finally:
-        for node in nodes:
-            client.publish(f"{prefix}/status/{node['id']}", json.dumps({"status": "offline"}), retain=True)
-        client.loop_stop()
-        client.disconnect()
