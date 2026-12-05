@@ -2,7 +2,6 @@
 
     python -m bluehanded serve [--config config.toml] [--simulate]
     python -m bluehanded create-user <username> --role admin|proctor
-    python -m bluehanded simulate [--config config.toml]      # fake nodes over MQTT
     python -m bluehanded fit-pathloss 1:-58 2:-66 3:-71 ...   # offline calibration helper
 """
 
@@ -28,7 +27,7 @@ def cmd_serve(args) -> None:
 
     cfg = load_config(args.config)
     if args.simulate:
-        cfg["mqtt"]["enabled"] = False
+        cfg["serial"]["enabled"] = False
         if not cfg["nodes"]:
             from .simulator import default_nodes
             cfg["nodes"] = default_nodes(cfg["room"]["width"], cfg["room"]["height"])
@@ -41,9 +40,9 @@ def cmd_serve(args) -> None:
         logging.warning("No users yet. Create one: python -m bluehanded create-user admin --role admin")
 
     ingest = None
-    if cfg["mqtt"]["enabled"]:
-        from .mqtt_ingest import MqttIngest
-        ingest = MqttIngest(engine, cfg["mqtt"])
+    if cfg["serial"]["enabled"]:
+        from .serial_ingest import SerialIngest
+        ingest = SerialIngest(engine, cfg["serial"])
         ingest.start()
 
     sim = None
@@ -82,18 +81,6 @@ def cmd_create_user(args) -> None:
     print(f"User '{args.username}' ({args.role}) saved")
 
 
-def cmd_simulate(args) -> None:
-    from .simulator import default_nodes, run_over_mqtt
-
-    cfg = load_config(args.config)
-    if args.mqtt_user:
-        cfg["mqtt"]["username"] = args.mqtt_user
-        cfg["mqtt"]["password"] = args.mqtt_password or getpass.getpass(f"MQTT password for {args.mqtt_user}: ")
-    room = cfg["room"]
-    nodes = cfg["nodes"] or default_nodes(room["width"], room["height"])
-    run_over_mqtt(cfg["mqtt"], room, nodes, scan_seconds=args.scan_seconds)
-
-
 def cmd_fit(args) -> None:
     from .rssi import fit_path_loss
 
@@ -111,8 +98,8 @@ def main(argv=None) -> None:
     p.add_argument("--verbose", "-v", action="store_true")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    s = sub.add_parser("serve", help="run the MQTT ingest, engine and dashboard")
-    s.add_argument("--simulate", action="store_true", help="feed fake nodes into the engine (no broker needed)")
+    s = sub.add_parser("serve", help="run the serial ingest, engine and dashboard")
+    s.add_argument("--simulate", action="store_true", help="feed fake nodes into the engine (no central ESP32 needed)")
     s.set_defaults(fn=cmd_serve)
 
     u = sub.add_parser("create-user", help="create or update a dashboard user")
@@ -120,12 +107,6 @@ def main(argv=None) -> None:
     u.add_argument("--role", choices=["proctor", "admin"], default="proctor")
     u.add_argument("--password", help="omit to be prompted")
     u.set_defaults(fn=cmd_create_user)
-
-    m = sub.add_parser("simulate", help="publish fake node scans to the MQTT broker")
-    m.add_argument("--scan-seconds", type=float, default=3.0)
-    m.add_argument("--mqtt-user", help="publish as this MQTT user (e.g. bluehanded-node)")
-    m.add_argument("--mqtt-password", help="omit to be prompted")
-    m.set_defaults(fn=cmd_simulate)
 
     f = sub.add_parser("fit-pathloss", help="fit RSSI0 and n from distance:rssi pairs")
     f.add_argument("points", nargs="+", help="e.g. 1:-58 2:-66 4:-74")

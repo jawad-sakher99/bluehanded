@@ -1,18 +1,15 @@
 # Blue-Handed server configuration.
 # Copy to config.toml and edit:  cp config.example.toml config.toml
-# Never commit config.toml (it holds passwords).
+# Never commit config.toml (it holds the dashboard secret key).
 
 [database]
 path = "bluehanded.db"
 
-[mqtt]
+[serial]
 enabled = true
-host = "localhost"          # Mosquitto runs on the Pi itself
-port = 1883                 # 8883 when TLS is enabled (Step 9)
-username = "bluehanded-server"
-password = "change-me"
-tls_ca = ""                 # e.g. "/etc/mosquitto/certs/ca.crt" to enable TLS
-topic_prefix = "blue-handed"
+port = "/dev/ttyUSB0"       # the central ESP32 on USB; /dev/ttyACM0 on some boards.
+                            # A stable name: ls /dev/serial/by-id/
+baud = 115200
 
 [web]
 host = "0.0.0.0"

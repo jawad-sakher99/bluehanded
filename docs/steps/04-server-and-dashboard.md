@@ -16,7 +16,7 @@ python -m bluehanded create-user admin --role admin
 python -m bluehanded serve --simulate
 ```
 
-Open <http://localhost:5000> and log in. `--simulate` skips MQTT and feeds the engine with four fake nodes in the corners of a 12 × 8 m hall and five fake devices:
+Open <http://localhost:5000> and log in. `--simulate` does not open the serial port and feeds the engine with four fake nodes in the corners of a 12 × 8 m hall and five fake devices:
 
 | Fake device | What should happen |
 |---|---|
@@ -29,7 +29,7 @@ Open <http://localhost:5000> and log in. `--simulate` skips MQTT and feeds the e
 Run the tests:
 
 ```bash
-python -m pytest            # 33 tests: Kalman, path loss, trilateration, rules, web, Socket.IO
+python -m pytest            # 42 tests: Kalman, path loss, trilateration, rules, web, Socket.IO, serial ingest
 ```
 
 ![Dashboard with the simulator running](../screenshots/dashboard.png)
@@ -38,9 +38,9 @@ python -m pytest            # 33 tests: Kalman, path loss, trilateration, rules,
 
 | File | Role | Report |
 |---|---|---|
-| `bluehanded/__main__.py` | Command line: `serve`, `create-user`, `simulate`, `fit-pathloss` | |
+| `bluehanded/__main__.py` | Command line: `serve`, `create-user`, `fit-pathloss` | |
 | `config.py` | Reads `config.toml` | |
-| `mqtt_ingest.py` | paho-mqtt subscriber for `scan/+` and `status/+`, pushes threshold config to nodes | 5.1.3 |
+| `serial_ingest.py` | Reads the central ESP32's JSON lines from the USB serial port (pyserial), checks them, writes the threshold config back for the nodes | 5.1.3 |
 | `rssi.py` | `Kalman1D`, `PathLossModel`, `fit_path_loss` | 4.3, 4.4 |
 | `localization.py` | Weighted least squares + Gauss-Newton multilateration | 4.5 |
 | `profiles.py` | Recognises earphones from UUIDs / appearance / Apple data / name | 4.6 |
@@ -52,7 +52,7 @@ python -m pytest            # 33 tests: Kalman, path loss, trilateration, rules,
 
 ## 4.3 Data flow
 
-1. A node publishes a scan batch. `mqtt_ingest` calls `engine.handle_scan(node_id, payload)`.
+1. A node sends a scan batch over ESP-NOW, the central prints it as one line on the USB serial port, and `serial_ingest` calls `engine.handle_scan(node_id, payload)`.
 2. For each device in the batch, the engine updates the Kalman filter of that (device, node) pair, converts the filtered RSSI to a distance, and stores raw + filtered + distance in `readings`.
 3. Every second `engine.tick()`:
    - computes each active device's position from all nodes that heard it in the last `stale_s` seconds,
@@ -68,7 +68,7 @@ python -m pytest            # 33 tests: Kalman, path loss, trilateration, rules,
 |---|---|
 | `users` | dashboard accounts (hashed passwords), role `proctor` or `admin` |
 | `sessions` | exam sessions; exactly one is active |
-| `nodes` | id, label, x, y, enabled, online, last_seen, ip, firmware |
+| `nodes` | id, label, x, y, enabled, online, last_seen, link RSSI (`wifi_rssi` column), firmware |
 | `devices` | one row per (session, MAC): name, audio profile, last position, suspicious |
 | `readings` | every raw and filtered RSSI with timestamp, node and distance |
 | `positions` | position history (one row per device every 5 s), used by the heatmap |

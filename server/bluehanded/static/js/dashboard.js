@@ -169,7 +169,7 @@
         <div><i class="dot ${n.online ? 'node' : 'node-off'}"></i><strong>${BH.esc(n.label || n.id)}</strong> <small>${BH.esc(n.id)}</small></div>
         <small>(${n.x} m, ${n.y} m) · ${n.online ? 'online' : 'offline'}
           ${n.last_seen ? ` · ${Math.round(now - n.last_seen)} s ago` : ''}
-          ${n.wifi_rssi ? ` · Wi-Fi ${n.wifi_rssi} dBm` : ''}${n.enabled ? '' : ' · not placed'}</small>
+          ${n.wifi_rssi ? ` · link ${n.wifi_rssi} dBm` : ''}${n.enabled ? '' : ' · not placed'}</small>
       </div>`).join('') || '<p class="empty">No nodes yet. Power on an ESP32 or add nodes in Admin.</p>';
   }
 

@@ -7,8 +7,9 @@
 
 | Constraint | How |
 |---|---|
-| Only authorised clients on MQTT | `allow_anonymous false`, password file, two accounts (server, nodes) |
-| A student cannot inject fake scans as the server, nor read the scans | ACL (`deploy/mosquitto-bluehanded.acl`): only `bluehanded-node` can write `scan/#`, only `bluehanded-server` can read it |
+| Nodes are not on any network | Nodes and central use ESP-NOW only; they join no Wi-Fi, so there is no network password to leak and nothing for a student to connect to |
+| Malformed or hostile radio packets cannot break the server | The central turns every packet into exactly one line; `serial_ingest.py` drops anything that is not valid JSON or has a bad node id (letters, digits, `-`, `_`, max 32) |
+| Unknown nodes cannot move positions | A node id the server does not know is registered **disabled** and is not used for positioning until an admin places it |
 | Dashboard login | Hashed passwords (Werkzeug PBKDF2), two roles, admin-only configuration |
 | CSRF | Every POST needs the per-session token |
 | Socket.IO only for logged-in users | Connection is refused otherwise |
@@ -16,57 +17,25 @@
 | Retention (7.1) | Per-session clear, "clear all", automatic purge after `retention_days` |
 | Anti-spoofing (7.2) | Alerts are warnings that a proctor must confirm physically |
 
-## 9.1 MQTT over TLS
+## 9.1 Known limit: ESP-NOW packets are not authenticated
 
-On the Pi:
+Anyone with an ESP32 near the hall can send ESP-NOW packets on the same channel. Someone who knows the protocol and the node ids could inject fake scans for `node-1`, or broadcast a fake beacon that makes the nodes send to their board instead of the central. The effects are wrong positions, missed or false alerts, or nodes showing offline; never access to the Pi or the data.
 
-```bash
-cd ~/bluehanded/server
-sudo ./deploy/make_certs.sh <pi-ip-address>
-sudo nano /etc/mosquitto/conf.d/bluehanded.conf
-```
+What protects you today:
 
-In that file, uncomment the `listener 8883` block and comment out `listener 1883` with its four lines. Then:
+- Alerts are always checked physically by a proctor (report 7.2).
+- A node that stops reaching the central shows **offline** on the dashboard within 30 s: treat it as an incident.
+- Every line from the central carries the sender's `from` MAC: watch it with miniterm (Step 3.4) to investigate. The server log names the `from` MAC of every packet it rejects.
 
-```bash
-sudo systemctl restart mosquitto
-journalctl -u mosquitto -n 20     # must show "Opening ipv4 listen socket on port 8883"
-```
-
-Server, in `config.toml`:
-
-```toml
-[mqtt]
-port = 8883
-tls_ca = "/etc/mosquitto/certs/ca.crt"
-host = "localhost"
-```
-
-`sudo systemctl restart bluehanded`, and check the log for `MQTT connected`.
-
-Nodes, in `esp32-node/include/secrets.h`:
-
-```c
-#define MQTT_HOST "192.168.1.10"   // must be the IP given to make_certs.sh
-#define MQTT_PORT 8883
-#define MQTT_USE_TLS
-static const char MQTT_CA_CERT[] = R"EOF(
------BEGIN CERTIFICATE-----
-...paste the content of /etc/mosquitto/certs/ca.crt here...
------END CERTIFICATE-----
-)EOF";
-```
-
-Re-flash every node (env `node`). TLS adds about 40 KB of RAM use per node; check `free_heap` in the node status stays above ~40 KB.
-
-Verify that plain MQTT is gone: `mosquitto_sub -h <pi-ip> -p 1883 -t '#'` must fail to connect.
+Future work for the final report: ESP-NOW encryption (a PMK on every board and an LMK per node–central pair; encrypted unicast only, so the beacon would stay broadcast), or a signature over each message with a key flashed per board.
 
 ## 9.2 HTTPS for the dashboard (recommended)
 
-Put the dashboard behind nginx with the same CA:
+The dashboard is plain HTTP on port 5000, so anyone on the same hotspot or Wi-Fi could read it. Put it behind nginx with a self-signed certificate:
 
 ```bash
 sudo apt install -y nginx
+sudo openssl req -x509 -newkey rsa:2048 -nodes -days 825 -subj "/CN=bluehanded.local"   -addext "subjectAltName=DNS:bluehanded.local"   -keyout /etc/nginx/bluehanded.key -out /etc/nginx/bluehanded.crt
 ```
 
 `/etc/nginx/sites-available/bluehanded`:
@@ -74,8 +43,8 @@ sudo apt install -y nginx
 ```nginx
 server {
     listen 443 ssl;
-    ssl_certificate     /etc/mosquitto/certs/server.crt;
-    ssl_certificate_key /etc/nginx/server.key;   # copy of the broker key readable by nginx
+    ssl_certificate     /etc/nginx/bluehanded.crt;
+    ssl_certificate_key /etc/nginx/bluehanded.key;
     location / {
         proxy_pass http://127.0.0.1:5000;
         proxy_http_version 1.1;
@@ -86,20 +55,20 @@ server {
 }
 ```
 
-Enable it, set `[web] host = "127.0.0.1"` in `config.toml` so Flask is only reachable through nginx, and import `ca.crt` as a trusted certificate on the proctors' laptops.
+Enable it (`sudo ln -s /etc/nginx/sites-available/bluehanded /etc/nginx/sites-enabled/ && sudo systemctl reload nginx`), set `[web] host = "127.0.0.1"` in `config.toml` so Flask is only reachable through nginx, and import `bluehanded.crt` as a trusted certificate on the proctors' laptops.
 
-## 9.3 Network
+## 9.3 Network (the Pi's Wi-Fi only)
 
-- Use a **dedicated router** for the system with WPA2/WPA3 and a strong password. Do not tell students the SSID password; hide the SSID if you want.
-- Turn off WPS and the router's admin page from Wi-Fi.
-- Give the Pi a fixed address (DHCP reservation).
+- Only the Pi uses Wi-Fi, and only for SSH and the dashboard. Use a phone hotspot with WPA2/WPA3 and a strong password that students do not know, or a staff Wi-Fi.
+- Do not use an open or student Wi-Fi during an exam.
+- The system keeps working if the Pi loses Wi-Fi: scanning, detection and logging go on through the central's USB cable; only the dashboard is unreachable until the Pi is back on the network.
 
 ## 9.4 Raspberry Pi
 
 ```bash
 sudo passwd <user>                         # strong password
 sudo apt install -y unattended-upgrades ufw
-sudo ufw allow 22/tcp; sudo ufw allow 443/tcp; sudo ufw allow 8883/tcp   # (5000 and 1883 only if not using nginx/TLS)
+sudo ufw allow 22/tcp; sudo ufw allow 443/tcp   # add 5000/tcp only if you do not use nginx
 sudo ufw enable
 ```
 
@@ -108,11 +77,11 @@ Prefer SSH keys and disable password login in `/etc/ssh/sshd_config` (`PasswordA
 ## 9.5 Physical
 
 - Mount nodes high or inside small enclosures, cable-tied, out of students' reach (report 7.2).
-- Keep the Pi and router in the invigilator area or a locked cabinet.
+- Keep the Pi and the central in the invigilator area or a locked cabinet. A long USB cable lets you place the central higher or nearer the middle of the hall for a better radio link.
 - A node going offline during an exam shows on the dashboard: treat it as an incident and check it.
 
 ## Done when
 
-- Port 1883 is closed and nodes and server work on 8883 with TLS.
-- Dashboard over HTTPS (or at least on a closed, password-protected Wi-Fi).
+- Dashboard over HTTPS (or at least on a closed, password-protected hotspot or Wi-Fi).
+- Everyone on the team knows the ESP-NOW limit (9.1) and what an offline node during an exam means.
 - Pi firewall on, default passwords changed.

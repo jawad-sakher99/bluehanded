@@ -2,8 +2,8 @@
 # Installed by deploy/install_pi.sh to /etc/systemd/system/bluehanded.service
 [Unit]
 Description=Blue-Handed exam hall BLE monitoring server
-After=network-online.target mosquitto.service
-Wants=network-online.target mosquitto.service
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=simple

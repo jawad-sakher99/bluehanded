@@ -4,7 +4,7 @@ Detection and Localization of Unauthorized Wireless Devices.
 
 ## About
 
-Blue-Handed is an anti-cheat system for exam halls. ESP32 nodes passively scan Bluetooth Low Energy (BLE) signals, and a Raspberry Pi estimates the location of suspicious devices and alerts the proctor on a web dashboard.
+Blue-Handed is an anti-cheat system for exam halls. ESP32 nodes passively scan Bluetooth Low Energy (BLE) signals and send them over ESP-NOW to a central ESP32 plugged into a Raspberry Pi by USB. The Pi estimates the location of suspicious devices and alerts the proctor on a web dashboard.
 
 
 ## Team
@@ -18,10 +18,19 @@ Blue-Handed is an anti-cheat system for exam halls. ESP32 nodes passively scan B
 
 - `docs/`: project report and documents
   - `docs/steps/`: **step-by-step build guide**, start with [Step 0: Overview](docs/steps/00-overview.md)
-- `esp32-node/`: ESP32 firmware (PlatformIO project, Arduino framework)
-  - `src/node.cpp`: final scanning node firmware (env `node`)
-  - `src/main.cpp`, `src/wifi_test.cpp`, `src/mqtt_test.cpp`: bench test programs
-- `server/`: Raspberry Pi application (Python): MQTT ingest, Kalman filter, multilateration, detection rules, SQLite, Flask + Socket.IO dashboard
+- `esp32-node/`: ESP32 firmware (PlatformIO project, Arduino core 3.x / ESP-IDF 5.5)
+  - `src/node.cpp`: scanner node firmware (envs `node-1` … `node-4`, one per board)
+  - `src/central.cpp`: central firmware, ESP-NOW ⇄ USB serial bridge (env `central`)
+  - `src/main.cpp`: BLE scan bench test (env `esp32dev`)
+- `server/`: Raspberry Pi application (Python): serial ingest, Kalman filter, multilateration, detection rules, SQLite, Flask + Socket.IO dashboard
+
+## Architecture
+
+```
+scanner nodes ──ESP-NOW──► central ESP32 ──USB cable──► Raspberry Pi ──Wi-Fi (hotspot / home)──► dashboard
+```
+
+The ESP32 boards join no Wi-Fi network and hold no passwords. The Pi's Wi-Fi is only used for SSH and the dashboard. Details in [Step 0](docs/steps/00-overview.md).
 
 ## Quick start (no hardware needed)
 
@@ -40,10 +49,10 @@ python -m pytest                           # run the tests
 
 | Step | Guide |
 |---|---|
-| 0 | [Overview, architecture, MQTT format](docs/steps/00-overview.md) |
+| 0 | [Overview, architecture, message format](docs/steps/00-overview.md) |
 | 1 | [Hardware and bench testing](docs/steps/01-hardware-and-bench-testing.md) |
-| 2 | [Raspberry Pi and MQTT broker](docs/steps/02-raspberry-pi-and-mqtt-broker.md) |
-| 3 | [ESP32 node firmware](docs/steps/03-esp32-node-firmware.md) |
+| 2 | [Raspberry Pi server](docs/steps/02-raspberry-pi-server.md) |
+| 3 | [ESP32 node and central firmware](docs/steps/03-esp32-node-firmware.md) |
 | 4 | [Server and dashboard](docs/steps/04-server-and-dashboard.md) |
 | 5 | [Node placement and calibration](docs/steps/05-node-placement-and-calibration.md) |
 | 6 | [Localization and detection](docs/steps/06-localization-and-detection.md) |
@@ -54,7 +63,7 @@ python -m pytest                           # run the tests
 
 ## Bench test programs
 
-The sections below describe the original test programs used to check each board (Step 1). The final firmware is `src/node.cpp` (environment `node`, see Step 3).
+The sections below describe the BLE test program used to check each board (Step 1). The final firmware is `src/node.cpp` (environments `node-1` … `node-4`) and `src/central.cpp` (environment `central`), see [Step 3](docs/steps/03-esp32-node-firmware.md).
 
 ## Running the test code
 
@@ -84,7 +93,7 @@ Notes:
 - BLE devices do not have an IP address. The test prints MAC, name (if advertised), RSSI and an approximate distance.
 - The distance uses the log-distance path loss model with `RSSI_AT_1M = -60` (measured at 1 m with a phone) and `PATH_LOSS_N = 2.5` (default, not calibrated yet). It is approximate and needs calibration in the real environment. Signals weaker than `MIN_RSSI = -90` dBm are ignored.
 - Many modern phones randomize their MAC address, so the same device may appear with different addresses.
-- The BLE library uses about 90% of the default flash. If we add Wi-Fi and MQTT, we will need a bigger partition table.
+- The BLE library uses about 90% of the default flash. The node firmware (BLE + ESP-NOW) therefore uses the bigger `huge_app.csv` partition table.
 
 ## Uploading code to the ESP32
 
@@ -99,52 +108,14 @@ Notes:
 - Use a USB cable that supports data, not a charge-only cable.
 - If no COM port appears when the board is connected, install the USB-to-serial driver for your board (CP210x or CH340, depending on the board).
 - Close the Serial Monitor before uploading, because it can block the port.
-## Wi-Fi test
 
-The project has these PlatformIO environments (plus `node`, the final firmware, see Step 3):
-- `esp32dev` (default): the BLE scanner test (`src/main.cpp`). It does not need Wi-Fi settings.
-- `wifi_test`: connects the ESP32 to Wi-Fi and prints its IP address (`src/wifi_test.cpp`).
+## ESP-NOW link test
 
-To run `wifi_test`:
-1. Copy `esp32-node/include/secrets.example.h` to `esp32-node/include/secrets.h`.
-2. Put your own network name and password in `secrets.h`. The network must be 2.4 GHz (ESP32 does not support 5 GHz).
-3. In PlatformIO Project Tasks, choose **wifi_test** > General > Build / Upload / Monitor (not `esp32dev`).
-
-Expected output:
-
-=== WiFi Test ===
-Connecting.......
-WiFi: CONNECTED
-IP address: 192.168.x.x
-
-
-Never commit `secrets.h`: it contains your Wi-Fi password and is ignored by Git.
-
-## Wi-Fi and MQTT tests
-
-The test environments are:
-- `esp32dev` (default): BLE scanner test (`src/main.cpp`). It does not need Wi-Fi settings.
-- `wifi_test`: connects the ESP32 to Wi-Fi and prints its IP address (`src/wifi_test.cpp`).
-- `mqtt_test`: connects to Wi-Fi, then to an MQTT broker, and publishes a message every 2 seconds (`src/mqtt_test.cpp`).
-
-Setup (needed for `wifi_test` and `mqtt_test`):
-1. Copy `esp32-node/include/secrets.example.h` to `esp32-node/include/secrets.h`.
-2. Edit `secrets.h`: your Wi-Fi name and password (2.4 GHz only, the ESP32 does not support 5 GHz) and `MQTT_HOST` (the IP address of the Raspberry Pi).
-3. In PlatformIO Project Tasks, choose the environment (`wifi_test` or `mqtt_test`) > General > Build / Upload / Monitor.
-
-Never commit `secrets.h`: it contains your Wi-Fi password and is ignored by Git.
-
-Raspberry Pi side (MQTT broker, needed for `mqtt_test`):
-1. Install Mosquitto: `sudo apt update && sudo apt install -y mosquitto mosquitto-clients`
-2. Allow connections from the network: create `/etc/mosquitto/conf.d/blue-handed.conf` with the two lines `listener 1883` and `allow_anonymous true`, then run `sudo systemctl restart mosquitto`.
-3. Watch the messages: `mosquitto_sub -h <pi-ip> -t blue-handed/test`
-
-Expected output of `mqtt_test` in the Serial Monitor:
+There is no separate Wi-Fi or MQTT test any more: the real firmware is the test. Flash one board with env `central` and another with env `node-1`, then open the Serial Monitor on the central. Within a few seconds it prints one line per packet from the node:
 
 ```
-WiFi connected, IP: 192.168.1.xx
-Connecting to MQTT... connected
-Published: hello from esp32 #0
+{"central":"ready","mac":"24:6F:28:AA:BB:00","channel":1,"espnow_version":2}
+{"rssi":-41,"from":"24:6f:28:aa:bb:01","msg":{"t":"scan","node":"node-1","seq":3,"uptime":12,"devices":[...]}}
 ```
 
-Note: `allow_anonymous true` lets any device on the network connect. It is only for testing on a private network. The final system should use a username/password and TLS.
+Nothing to configure: no `secrets.h`, no network name, no password. Full instructions in [Step 3](docs/steps/03-esp32-node-firmware.md).
