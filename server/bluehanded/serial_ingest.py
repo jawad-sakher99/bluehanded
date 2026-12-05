@@ -106,9 +106,17 @@ class SerialIngest:
             if msg.get("t") == "scan":
                 self.engine.handle_scan(node_id, msg)
             elif msg.get("t") == "status":
-                if isinstance(obj.get("rssi"), int):
-                    msg["wifi_rssi"] = obj["rssi"]  # ESP-NOW link strength at the central
-                self.engine.handle_status(node_id, msg)
+                # Pass on only typed fields: a node can put anything in its JSON, or even end
+                # "msg" early and add its own top-level keys, and these values reach the dashboard.
+                def typed(v, t):
+                    return v if type(v) is t else None
+                fw = typed(msg.get("fw"), str)
+                self.engine.handle_status(node_id, {
+                    "status": "offline" if msg.get("status") == "offline" else "online",
+                    "wifi_rssi": typed(obj.get("rssi"), int),  # ESP-NOW link strength at the central
+                    "uptime": typed(msg.get("uptime"), int),
+                    "fw": fw[:16] if fw else None,
+                })
         except Exception:
             log.exception("Bad message from %s", node_id)
 

@@ -63,3 +63,13 @@ def test_config_pushed_on_central_ready_and_settings_change(ingest):
     assert ingest.ser.written == b'{"min_rssi": -90, "scan_seconds": 3}\n'
     ingest.engine.update_settings({"node_min_rssi": -80})
     assert ingest.ser.written.endswith(b'{"min_rssi": -80, "scan_seconds": 3}\n')
+
+
+def test_status_fields_from_radio_are_typed(ingest):
+    # The node closes "msg" early so a second top-level "rssi" (a string) wins in json.loads.
+    evil = (b'{"rssi":-50,"from":"aa:bb:cc:dd:ee:ff","msg":{"t":"status","node":"node-1",'
+            b'"wifi_rssi":"<img src=x>","uptime":"<b>","fw":"' + b"x" * 100 + b'"},"rssi":"<img src=x>"}\n')
+    ingest.handle_line(evil)
+    node = ingest.engine.db.one("SELECT * FROM nodes WHERE id='node-1'")
+    assert node["online"] == 1
+    assert node["wifi_rssi"] is None and node["uptime_s"] is None and node["firmware"] == "x" * 16
