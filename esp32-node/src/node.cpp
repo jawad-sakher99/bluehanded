@@ -185,7 +185,7 @@ void handleBeacon() {
   // never beat the live central. A lower power-up number is a replaced central board
   // (new flash): taken only after the current one has been silent for a minute.
   bool fresh = !haveCentral || boot > centralBoot || (boot == centralBoot && counter > centralCounter) ||
-               millis() - lastBeaconMs > REPLACED_CENTRAL_AFTER_MS;
+               (boot < centralBoot && millis() - lastBeaconMs > REPLACED_CENTRAL_AFTER_MS);
   if (!fresh) return;
   buf[payloadLen] = 0;
   JsonDocument doc;
