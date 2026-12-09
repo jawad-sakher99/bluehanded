@@ -29,7 +29,7 @@ Open <http://localhost:5000> and log in. `--simulate` does not open the serial p
 Run the tests:
 
 ```bash
-python -m pytest            # 42 tests: Kalman, path loss, trilateration, rules, web, Socket.IO, serial ingest
+python -m pytest            # 45 tests: Kalman, path loss, trilateration, rules, web, Socket.IO, serial ingest, CSV export
 ```
 
 ![Dashboard with the simulator running](../screenshots/dashboard.png)

@@ -131,7 +131,7 @@ You should see one `"t":"scan"` line per node every ~3 seconds and a `"t":"statu
 | Reset the central (`EN`) | Server log shows `Central: {'central': 'ready', ...}` and re-sends the settings |
 | Power off a node | Dashboard shows it offline within ~30 s |
 | Change "Node minimum RSSI" to -80 in Admin > Thresholds | Each node's Serial Monitor prints `Config updated: min_rssi=-80` within 2 s |
-| 30+ BLE devices nearby | Several packets per scan cycle, no crash; `free_heap` stays stable |
+| 30+ BLE devices nearby | Several packets per scan cycle, no crash; `free_heap` in the node's `"t":"status"` lines stays stable (watch them with miniterm, 3.5; the dashboard does not show it) |
 | Node at the far end of the hall | `tx_fail` in the node log stays 0 or grows slowly; `link` on the dashboard above about -85 dBm |
 
 ## Troubleshooting

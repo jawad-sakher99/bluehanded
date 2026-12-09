@@ -32,9 +32,9 @@ log = logging.getLogger(__name__)
 Emit = Callable[[str, object], None]
 
 POSITION_ALPHA = 0.3  # weight of a new position fix in the smoothed position
-NEAR_MAJORITY = 0.6
+NEAR_MAJORITY = 0.6  # fraction of the last ticks in which the device must be near
 FLOOR_MARGIN_DB = 3  # readings within this many dB of node_min_rssi are not used for positioning
-COVERAGE_SLACK = 1.25  # allowed overshoot of the nearest-node distance for "inside the hall"  # fraction of the last ticks in which the device must be near
+COVERAGE_SLACK = 1.25  # allowed overshoot of the nearest-node distance for "inside the hall"
 
 
 def norm_mac(mac: str) -> str:
@@ -144,7 +144,7 @@ class Engine:
 
     # --------------------------------------------------------------- ingest
     def handle_status(self, node_id: str, payload: dict) -> None:
-        """Heartbeat / LWT message from a node."""
+        """Heartbeat from a node (via the central). Offline is detected in tick(), by silence."""
         now = time.time()
         online = payload.get("status", "online") != "offline"
         with self.lock:
