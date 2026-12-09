@@ -22,7 +22,7 @@ Reuse the GP1 chapters and add what was built and measured.
 7. **Calibration** (new): measurements and fitted curve (Step 5)
 8. **Testing and results** (new): unit tests (`pytest`), simulator results, field tests T1–T6 with tables and plots (Step 8)
 9. Professional constraints: how each was met (Step 9 table)
-10. Limitations and future work: MAC randomisation, unauthenticated ESP-NOW (Step 9.1), open-plan halls, fingerprinting / ML (from related work), ceiling-mounted nodes, PoE nodes, OTA updates
+10. Limitations and future work: MAC randomisation, one shared ESP-NOW team key and unencrypted scan data (Step 9.1), open-plan halls, fingerprinting / ML (from related work), ceiling-mounted nodes, PoE nodes, OTA updates
 11. Roles (Chapter 9)
 12. References
 

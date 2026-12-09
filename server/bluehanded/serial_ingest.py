@@ -1,9 +1,11 @@
 """USB serial link to the central ESP32, the ESP-NOW gateway (report 5.1.3).
 
-central -> server, one JSON line per ESP-NOW packet a node sent:
+central -> server, one JSON line per ESP-NOW packet a node sent (the central has already checked
+its HMAC signature and freshness, see esp32-node/include/espnow_link.h, and stripped it):
   {"rssi": -48, "from": "aa:bb:cc:dd:ee:ff", "msg": {"t": "scan", "node": "node-1", "seq": 42, "devices": [...]}}
   {"rssi": -50, "from": "...", "msg": {"t": "status", "node": "node-1", "uptime": 360, "fw": "2.0.0", ...}}
   {"central": "ready", ...}   when the central boots (the server then re-sends the config)
+  {"central": "rejected", "bad_tag": 3, "too_old": 0, ...}   dropped packets, every 10 s
 server -> central, one JSON line, broadcast by the central to every node:
   {"min_rssi": -85, "scan_seconds": 3}
 """
@@ -91,7 +93,8 @@ class SerialIngest:
         if not isinstance(obj, dict):
             return
         if "central" in obj:
-            log.info("Central: %s", obj)
+            # "rejected": unsigned, wrongly signed (other key) or replayed ESP-NOW packets
+            log.log(logging.WARNING if obj["central"] == "rejected" else logging.INFO, "Central: %s", obj)
             if obj["central"] == "ready":
                 self.push_node_config(self.engine.settings)
             return

@@ -8,6 +8,7 @@
 | Constraint | How |
 |---|---|
 | Nodes are not on any network | Nodes and central use ESP-NOW only; they join no Wi-Fi, so there is no network password to leak and nothing for a student to connect to |
+| Forged or replayed radio packets are dropped | Every ESP-NOW packet is signed with the team key (HMAC-SHA256) and must be recent (9.1) |
 | Malformed or hostile radio packets cannot break the server | The central turns every packet into exactly one line; `serial_ingest.py` drops anything that is not valid JSON or has a bad node id (letters, digits, `-`, `_`, max 32) |
 | Unknown nodes cannot move positions | A node id the server does not know is registered **disabled** and is not used for positioning until an admin places it |
 | Dashboard login | Hashed passwords (Werkzeug PBKDF2), two roles, admin-only configuration |
@@ -17,17 +18,36 @@
 | Retention (7.1) | Per-session clear, "clear all", automatic purge after `retention_days` |
 | Anti-spoofing (7.2) | Alerts are warnings that a proctor must confirm physically |
 
-## 9.1 Known limit: ESP-NOW packets are not authenticated
+## 9.1 Signed ESP-NOW packets (team key)
 
-Anyone with an ESP32 near the hall can send ESP-NOW packets on the same channel. Someone who knows the protocol and the node ids could inject fake scans for `node-1`, or broadcast a fake beacon that makes the nodes send to their board instead of the central. The effects are wrong positions, missed or false alerts, or nodes showing offline; never access to the Pi or the data.
+ESP-NOW itself has no authentication: anyone with an ESP32 near the hall can send packets on the same channel. Without protection they could inject fake scans for `node-1`, or broadcast a fake beacon that changes the nodes' threshold or makes them send to their board instead of the central.
 
-What protects you today:
+So every packet is signed with a **team key**, in both directions:
 
-- Alerts are always checked physically by a proctor (report 7.2).
-- A node that stops reaching the central shows **offline** on the dashboard within 30 s: treat it as an incident.
-- Every line from the central carries the sender's `from` MAC: watch it with miniterm (Step 3.4) to investigate. The server log names the `from` MAC of every packet it rejects.
+| Packet | Signed by | Checked by | Also checked |
+|---|---|---|---|
+| Beacon (settings), central → nodes | central | every node | newer than the last beacon (counter), so an old beacon cannot be replayed |
+| Scan / heartbeat, node → central | node | central, before anything reaches the Pi | echoes one of the central's last 5 beacons (~10 s), so recorded packets cannot be replayed later |
 
-Future work for the final report: ESP-NOW encryption (a PMK on every board and an LMK per node–central pair; encrypted unicast only, so the beacon would stay broadcast), or a signature over each message with a key flashed per board.
+How it works (`esp32-node/include/espnow_link.h`): after the JSON, each packet carries the central's random power-up id (4 bytes), a beacon counter (4 bytes) and the first 16 bytes of HMAC-SHA256(key, JSON + id + counter). A wrong or missing signature is dropped. The JSON itself is not encrypted: the scan data is not secret, it only must not be forged.
+
+**Set the key:** Step 3.2. In short: make 32 random bytes, put them in `esp32-node/include/link_key.h` (copied from `link_key.example.h`), use the same file for the central and every node. `link_key.h` is in `.gitignore`.
+
+**Keep the key secret:**
+
+- Share it only with the team, by a private channel. Never commit it, never paste it in an issue, a screenshot or the report.
+- Anyone with the key can sign fake packets. Anyone with physical access to a board can read the key out of its flash. Mount the nodes out of reach (9.5).
+- If the key leaks or a board is lost: make a new key and reflash **all** boards.
+
+**What it does not stop:**
+
+- **Radio jamming** or flooding channel 1: nodes then show **offline** on the dashboard within 30 s. Treat it as an incident.
+- A short gap after the central restarts: nodes accept the restarted central's new power-up id only after 10 s without beacons, so a recording of an old central cannot take over a live one.
+- Students' own BLE devices are still only *detected*: alerts are warnings that a proctor checks physically (report 7.2).
+
+**Watching for attacks:** the central prints `{"central":"rejected","bad_tag":N,"too_old":M,...}` every 10 s when it dropped packets, and the server logs it as a warning (`journalctl -u bluehanded`). `bad_tag` means a board with another key or a forged packet; `too_old` means a node far from the central or a replay. To find the sender, stop the service and watch the raw lines with miniterm (Step 3.5).
+
+Future work for the final report: one key per board instead of one team key (a stolen board then only exposes its own key), and ESP-NOW encryption (PMK/LMK) to hide the scan data too.
 
 ## 9.2 HTTPS for the dashboard (recommended)
 
@@ -35,7 +55,9 @@ The dashboard is plain HTTP on port 5000, so anyone on the same hotspot or Wi-Fi
 
 ```bash
 sudo apt install -y nginx
-sudo openssl req -x509 -newkey rsa:2048 -nodes -days 825 -subj "/CN=bluehanded.local"   -addext "subjectAltName=DNS:bluehanded.local"   -keyout /etc/nginx/bluehanded.key -out /etc/nginx/bluehanded.crt
+sudo openssl req -x509 -newkey rsa:2048 -nodes -days 825 -subj "/CN=bluehanded.local" \
+  -addext "subjectAltName=DNS:bluehanded.local" \
+  -keyout /etc/nginx/bluehanded.key -out /etc/nginx/bluehanded.crt
 ```
 
 `/etc/nginx/sites-available/bluehanded`:
@@ -83,5 +105,5 @@ Prefer SSH keys and disable password login in `/etc/ssh/sshd_config` (`PasswordA
 ## Done when
 
 - Dashboard over HTTPS (or at least on a closed, password-protected hotspot or Wi-Fi).
-- Everyone on the team knows the ESP-NOW limit (9.1) and what an offline node during an exam means.
+- All boards run with your own team key (not the example), the key is not in Git, and everyone knows what an offline node or a `rejected` warning during an exam means (9.1).
 - Pi firewall on, default passwords changed.

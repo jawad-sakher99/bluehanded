@@ -24,7 +24,7 @@ Do this for every board. Label each one right away: `N1`, `N2`, `N3`, `N4` for t
 
 1. Follow the README "Running the test code" section with the `esp32dev` environment.
 2. With a phone nearby, the Serial Monitor must show lines like `MAC: ... | RSSI: -62 dBm`.
-3. Radio link test: flash one board with env `central` and another with `node-1` (Step 3). Open the Serial Monitor on the central: within a few seconds it prints `{"rssi":...,"msg":{"t":"scan","node":"node-1",...}}` lines. Swap the roles to test the other boards.
+3. Radio link test: set the team key (Step 3.2), then flash one board with env `central` and another with `node-1` (Step 3). Open the Serial Monitor on the central: within a few seconds it prints `{"rssi":...,"msg":{"t":"scan","node":"node-1",...}}` lines. Swap the roles to test the other boards.
 
 Write the results in a table:
 

@@ -70,7 +70,7 @@ server/              Raspberry Pi application (Python)
 
 ## Message format (contract between firmware and server)
 
-All messages are JSON. ESP-NOW v2 (ESP-IDF 5.4+) carries up to 1470 bytes per packet; a node fills each packet up to 1400 bytes and sends several packets when it hears many devices.
+All messages are JSON. Over the radio, each packet also carries a signature after the JSON (24 bytes: the central's power-up id, its beacon counter, and an HMAC-SHA256 tag made with the team key, see Step 9.1); the central checks it and strips it, so the Pi only ever sees the JSON. ESP-NOW v2 (ESP-IDF 5.4+) carries up to 1470 bytes per packet; a node fills each packet up to 1400 bytes and sends several packets when it hears many devices.
 
 **Node → central (ESP-NOW)**, one scan batch per scan cycle:
 
@@ -85,13 +85,14 @@ All messages are JSON. ESP-NOW v2 (ESP-IDF 5.4+) carries up to 1470 bytes per pa
 
 `rssi` is the mean over the scan window. Only `mac` and `rssi` are required.
 
-Heartbeat every 10 s: `{"t":"status","node":"node-1","status":"online","uptime":360,"fw":"2.0.0","min_rssi":-90,"free_heap":180000,"tx_fail":0}`. There is no "last will": the server marks a node offline when it has heard nothing from it for 30 s.
+Heartbeat every 10 s: `{"t":"status","node":"node-1","status":"online","uptime":360,"fw":"2.1.0","min_rssi":-90,"free_heap":180000,"tx_fail":0}`. There is no "last will": the server marks a node offline when it has heard nothing from it for 30 s.
 
-**Central → Pi (USB serial, 115200 baud)**, one line per ESP-NOW packet. The central does not parse the node's JSON, it wraps it and adds the radio signal strength of the link (`rssi`, shown as "link" on the dashboard) and the sender's MAC:
+**Central → Pi (USB serial, 115200 baud)**, one line per valid ESP-NOW packet. The central does not parse the node's JSON, it wraps it and adds the radio signal strength of the link (`rssi`, shown as "link" on the dashboard) and the sender's MAC:
 
 ```
 {"rssi":-48,"from":"24:6f:28:aa:bb:01","msg":{"t":"scan","node":"node-1",...}}
 {"central":"ready","mac":"24:6F:28:AA:BB:00","channel":1,"espnow_version":2}    ← at boot
+{"central":"rejected","bad_tag":3,"too_old":0,"queue_full":0}                   ← every 10 s, only if it dropped packets
 ```
 
-**Pi → central → nodes**: the server writes `{"min_rssi": -90, "scan_seconds": 3}` + newline to the serial port when it connects, when the central reboots and when an admin changes the settings. The central broadcasts the last config it received every 2 s, wrapped as `{"cfg":{"min_rssi": -90, "scan_seconds": 3}}`. That broadcast is also the **beacon** (the `cfg` key is how a node tells it apart from other nodes' broadcasts): a node learns the central's MAC address from it, then sends to the central directly (unicast is acknowledged and retried by the radio, broadcast is not).
+**Pi → central → nodes**: the server writes `{"min_rssi": -90, "scan_seconds": 3}` + newline to the serial port when it connects, when the central reboots and when an admin changes the settings. The central broadcasts the last config it received every 2 s, wrapped as `{"cfg":{"min_rssi": -90, "scan_seconds": 3}}`. That broadcast is also the **beacon** (the `cfg` key tells it apart from node packets, which are signed with the same key): a node learns the central's MAC address from it, then sends to the central directly (unicast is acknowledged and retried by the radio). A node sends nothing before it has a valid beacon.

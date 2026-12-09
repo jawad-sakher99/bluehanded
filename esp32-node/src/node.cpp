@@ -9,13 +9,15 @@
 //   - sends a heartbeat {"t":"status", ...} every 10 s (the server marks a node
 //     offline when it stops hearing from it),
 //   - listens for the central's beacon {"cfg":{"min_rssi": -85, "scan_seconds": 3}}: it saves
-//     the settings in flash (NVS) and learns the central's MAC address from it, then
-//     sends unicast (acknowledged, retried) instead of broadcast,
+//     the settings in flash (NVS) and learns the central's MAC address from it; nothing is
+//     sent before a valid beacon, then everything goes unicast (acknowledged, retried),
+//   - signs every packet and checks every beacon with the team key (include/link_key.h,
+//     format in include/espnow_link.h), so boards without the key are ignored,
 //   - forwards hints the server uses to recognise earphones: service UUIDs,
 //     GAP appearance, manufacturer company id and first data byte.
 //
-// No Wi-Fi network, no passwords. The only per-board setting is NODE_ID, given by the
-// PlatformIO environment: build env "node-1" for board 1, "node-2" for board 2, ...
+// No Wi-Fi network. Per board: NODE_ID, from the PlatformIO environment ("node-1" for
+// board 1, ...). Same on all boards: the team key in include/link_key.h.
 
 #include <Arduino.h>
 #include <ArduinoJson.h>
@@ -35,8 +37,9 @@
 #error "NODE_ID is set by the PlatformIO environment: build node-1, node-2, ... not this file alone"
 #endif
 
-static const char* FW_VERSION = "2.0.0";
-static const size_t MAX_MSG = 1400;     // ESP-NOW v2 carries up to 1470 bytes per packet
+static const char* FW_VERSION = "2.1.0";
+static const size_t MAX_MSG = 1400;     // + LINK_OVERHEAD; ESP-NOW v2 carries up to 1470 bytes
+static const uint32_t NEW_BOOT_AFTER_MS = 10000;  // accept a rebooted central only after this silence
 static const uint32_t HEARTBEAT_MS = 10000;
 static const size_t MAX_TRACKED = 150;  // protects RAM in a crowded room
 static const size_t MAX_NAME = 29;      // keeps one device well inside one packet
@@ -45,14 +48,17 @@ static const size_t MAX_NAME = 29;      // keeps one device well inside one pack
 static int minRssi = -90;
 static int scanSeconds = 3;
 
-// The central's MAC address: broadcast until its beacon has been heard.
-static uint8_t central[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+// The central, learned from its last valid beacon.
+static uint8_t central[6];
 static bool haveCentral = false;
+static uint32_t centralBoot = 0, centralCounter = 0, lastBeaconMs = 0;
 
-// Beacon handed from the ESP-NOW callback (Wi-Fi task) to loop().
-static char beacon[256];
+// Latest beacon, handed from the ESP-NOW callback (Wi-Fi task) to loop().
+static uint8_t beacon[256];
+static size_t beaconLen = 0;
 static uint8_t beaconFrom[6];
-static volatile bool beaconPending = false;
+static bool beaconPending = false;
+static portMUX_TYPE beaconMux = portMUX_INITIALIZER_UNLOCKED;
 static std::atomic<uint32_t> txFail{0};
 
 Preferences prefs;
@@ -142,13 +148,15 @@ void applyConfig(JsonObjectConst doc) {
 }
 
 // ---------------------------------------------------------------- ESP-NOW
-// Runs in the Wi-Fi task: copy the beacon, loop() handles it.
+// Runs in the Wi-Fi task: keep the newest packet, loop() checks it.
 void onRecv(const esp_now_recv_info_t* info, const uint8_t* data, int len) {
-  if (beaconPending || len <= 0 || len >= (int)sizeof(beacon) || data[0] != '{') return;
+  if (len <= 0 || len > (int)sizeof(beacon)) return;
+  portENTER_CRITICAL(&beaconMux);
   memcpy(beacon, data, len);
-  beacon[len] = 0;
+  beaconLen = len;
   memcpy(beaconFrom, info->src_addr, 6);
   beaconPending = true;
+  portEXIT_CRITICAL(&beaconMux);
 }
 
 void onSent(const esp_now_send_info_t* info, esp_now_send_status_t status) {
@@ -156,32 +164,57 @@ void onSent(const esp_now_send_info_t* info, esp_now_send_status_t status) {
 }
 
 void handleBeacon() {
-  if (!beaconPending) return;
-  JsonDocument doc;
-  // Nodes broadcast their scans until they find the central: only the central's beacon has "cfg".
-  if (deserializeJson(doc, beacon) || !doc["cfg"].is<JsonObjectConst>()) {
-    beaconPending = false;
-    return;
+  uint8_t buf[sizeof(beacon) + 1];
+  uint8_t from[6];
+  size_t len;
+  portENTER_CRITICAL(&beaconMux);
+  bool pending = beaconPending;
+  len = beaconLen;
+  if (pending) {
+    memcpy(buf, beacon, len);
+    memcpy(from, beaconFrom, 6);
   }
-  if (!haveCentral || memcmp(beaconFrom, central, 6) != 0) {
+  beaconPending = false;
+  portEXIT_CRITICAL(&beaconMux);
+  if (!pending) return;
+
+  size_t payloadLen;
+  uint32_t boot, counter;
+  if (!linkVerify(buf, len, &payloadLen, &boot, &counter)) return;  // not signed with our key
+  // Replay check: one central power-up must count up. A new power-up id is only taken
+  // when the current central has been silent, so recorded old beacons cannot take over.
+  bool fresh = !haveCentral || (boot == centralBoot ? counter > centralCounter
+                                                    : millis() - lastBeaconMs > NEW_BOOT_AFTER_MS);
+  if (!fresh) return;
+  buf[payloadLen] = 0;
+  JsonDocument doc;
+  // Node packets are signed with the same key: only the central's beacon has "cfg".
+  if (deserializeJson(doc, (const char*)buf, payloadLen) || !doc["cfg"].is<JsonObjectConst>()) return;
+
+  centralBoot = boot;
+  centralCounter = counter;
+  lastBeaconMs = millis();
+  if (!haveCentral || memcmp(from, central, 6) != 0) {
     if (haveCentral) esp_now_del_peer(central);
-    memcpy(central, beaconFrom, 6);
+    memcpy(central, from, 6);
     espnowAddPeer(central);
     haveCentral = true;
     Serial.printf("Central found: %02x:%02x:%02x:%02x:%02x:%02x\n", central[0], central[1], central[2], central[3],
                   central[4], central[5]);
   }
   applyConfig(doc["cfg"].as<JsonObjectConst>());
-  beaconPending = false;
 }
 
 void sendDoc(JsonDocument& doc) {
-  static char buf[MAX_MSG + 64];
-  size_t n = serializeJson(doc, buf, sizeof(buf));
-  esp_err_t err = esp_now_send(central, (const uint8_t*)buf, n);
+  handleBeacon();            // echo the newest beacon: the central only accepts recent ones
+  if (!haveCentral) return;  // no valid beacon yet: the central would reject it anyway
+  static uint8_t buf[MAX_MSG + 64 + LINK_OVERHEAD];
+  size_t n = serializeJson(doc, (char*)buf, sizeof(buf) - LINK_OVERHEAD);
+  n = linkSign(buf, n, centralBoot, centralCounter);
+  esp_err_t err = esp_now_send(central, buf, n);
   if (err == ESP_ERR_ESPNOW_NO_MEM) {  // send queue full: wait and retry once
     delay(20);
-    err = esp_now_send(central, (const uint8_t*)buf, n);
+    err = esp_now_send(central, buf, n);
   }
   if (err != ESP_OK) Serial.printf("ESP-NOW send failed: %s (%u bytes)\n", esp_err_to_name(err), (unsigned)n);
   delay(5);  // pace back-to-back packets
@@ -258,7 +291,7 @@ void scanAndSend() {
   }
   sendDoc(doc);
   Serial.printf("Scan #%u: %u devices >= %d dBm, %s, %u failed sends\n", (unsigned)seq, (unsigned)items.size(),
-                minRssi, haveCentral ? "to central" : "broadcast (no central yet)", (unsigned)txFail.load());
+                minRssi, haveCentral ? "sent to central" : "NOT sent, no valid beacon yet", (unsigned)txFail.load());
 }
 
 // ---------------------------------------------------------------- setup / loop
@@ -279,16 +312,13 @@ void setup() {
 
   espnowBegin(onRecv);
   esp_now_register_send_cb(onSent);
-  espnowAddPeer(BROADCAST_ADDR);
   Serial.printf("MAC %s, ESP-NOW channel %d, waiting for the central's beacon\n", WiFi.macAddress().c_str(),
                 ESPNOW_CHANNEL);
-  sendStatus();
 }
 
 void loop() {
-  handleBeacon();
+  handleBeacon();  // apply new settings before the scan; sendDoc() checks again before sending
   scanAndSend();
-  handleBeacon();
   if (millis() - lastHeartbeat > HEARTBEAT_MS) {
     lastHeartbeat = millis();
     sendStatus();

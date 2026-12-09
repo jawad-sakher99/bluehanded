@@ -30,7 +30,7 @@ Blue-Handed is an anti-cheat system for exam halls. ESP32 nodes passively scan B
 scanner nodes ──ESP-NOW──► central ESP32 ──USB cable──► Raspberry Pi ──Wi-Fi (hotspot / home)──► dashboard
 ```
 
-The ESP32 boards join no Wi-Fi network and hold no passwords. The Pi's Wi-Fi is only used for SSH and the dashboard. Details in [Step 0](docs/steps/00-overview.md).
+The ESP32 boards join no Wi-Fi network; they share one team key that signs every ESP-NOW packet. The Pi's Wi-Fi is only used for SSH and the dashboard. Details in [Step 0](docs/steps/00-overview.md).
 
 ## Quick start (no hardware needed)
 
@@ -118,4 +118,4 @@ There is no separate Wi-Fi or MQTT test any more: the real firmware is the test.
 {"rssi":-41,"from":"24:6f:28:aa:bb:01","msg":{"t":"scan","node":"node-1","seq":3,"uptime":12,"devices":[...]}}
 ```
 
-Nothing to configure: no `secrets.h`, no network name, no password. Full instructions in [Step 3](docs/steps/03-esp32-node-firmware.md).
+No network name or password. The only setup is the **team key** that signs every ESP-NOW packet: copy `esp32-node/include/link_key.example.h` to `link_key.h` and put your key in it (same file on every board, never committed). Full instructions in [Step 3](docs/steps/03-esp32-node-firmware.md), security details in [Step 9.1](docs/steps/09-security-hardening.md).

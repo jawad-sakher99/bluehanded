@@ -30,7 +30,7 @@ Log out and back in (or reboot) once so the new `dialout` group applies to your 
 
 ## 2.3 Find the central's serial port
 
-Flash the central first (Step 3.2), then plug it into any USB port of the Pi:
+Flash the central first (Step 3.3), then plug it into any USB port of the Pi:
 
 ```bash
 ls /dev/serial/by-id/
