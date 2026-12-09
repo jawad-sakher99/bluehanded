@@ -70,7 +70,7 @@ server/              Raspberry Pi application (Python)
 
 ## Message format (contract between firmware and server)
 
-All messages are JSON. Over the radio, each packet also carries a signature after the JSON (24 bytes: the central's power-up id, its beacon counter, and an HMAC-SHA256 tag made with the team key, see Step 9.1); the central checks it and strips it, so the Pi only ever sees the JSON. ESP-NOW v2 (ESP-IDF 5.4+) carries up to 1470 bytes per packet; a node fills each packet up to 1400 bytes and sends several packets when it hears many devices.
+All messages are JSON. Over the radio, each packet also carries a signature after the JSON (24 bytes: the central's power-up number, its beacon counter, and an HMAC-SHA256 tag made with the team key over the sender's MAC, the JSON and both numbers, see Step 9.1); the central checks it and strips it, so the Pi only ever sees the JSON. ESP-NOW v2 (ESP-IDF 5.4+) carries up to 1470 bytes per packet; a node fills each packet up to 1400 bytes and sends several packets when it hears many devices.
 
 **Node → central (ESP-NOW)**, one scan batch per scan cycle:
 
@@ -91,7 +91,7 @@ Heartbeat every 10 s: `{"t":"status","node":"node-1","status":"online","uptime":
 
 ```
 {"rssi":-48,"from":"24:6f:28:aa:bb:01","msg":{"t":"scan","node":"node-1",...}}
-{"central":"ready","mac":"24:6F:28:AA:BB:00","channel":1,"espnow_version":2}    ← at boot
+{"central":"ready","mac":"24:6F:28:AA:BB:00","channel":1,"espnow_version":2,"boot":7}    ← at boot
 {"central":"rejected","bad_tag":3,"too_old":0,"queue_full":0}                   ← every 10 s, only if it dropped packets
 ```
 

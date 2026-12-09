@@ -37,7 +37,7 @@ BLE and the Wi-Fi radio together are too big for the default partition, so the n
 
 `esp32-node/src/central.cpp`, environment **`central`**. Its only setting is the team key; it has no BLE:
 
-- It checks every ESP-NOW packet: valid signature, and it must echo one of the central's last 5 beacons (~10 s), so recorded packets cannot be replayed. Bad packets are counted, and every 10 s it prints `{"central":"rejected","bad_tag":3,"too_old":0,...}` if there were any.
+- It checks every ESP-NOW packet: valid signature, and it must echo one of the central's last 5 beacons (~10 s), and it must not be a copy of a packet it already forwarded, so recorded packets cannot be replayed. Bad packets are counted, and every 10 s it prints `{"central":"rejected","bad_tag":3,"too_old":0,...}` if there were any.
 - Every valid packet is printed on the USB serial port (115200 baud) as one JSON line: `{"rssi":-48,"from":"<node MAC>","msg":<the node's JSON>}`.
 - Every line the Pi writes to it (the settings) is broadcast to the nodes at once, then every 2 s.
 - At boot it prints `{"central":"ready",...}` so the server re-sends the settings.
@@ -146,6 +146,7 @@ You should see one `"t":"scan"` line per node every ~3 seconds and a `"t":"statu
 | `LINK_KEY is still the example key` on the serial monitor | Put the real key in `link_key.h` (3.2) and reflash |
 | Server log: `Central: {'central': 'rejected', 'bad_tag': ...}` | A board with another key (or a foreign ESP-NOW device) is sending. Reflash your boards with the team key; if all are right, see Step 9.1 |
 | Server log: `'too_old'` grows | A node missed the central's beacons for over 10 s (e.g. too far away; it recovers by itself), or someone replays recorded packets |
+| Spare central board flashed, nodes ignore it for a minute | Normal: a new board starts its power-up number from 1, and nodes take a lower number only after the old central has been silent for 60 s (Step 9.1) |
 | `failed sends` keeps growing | Node too far from the central or behind metal; move the central (it can sit on a long USB cable) or the node |
 | Central prints nothing | Normal until a node runs; check `espnow_version` is 2 on the `ready` line |
 | Server log: `Central not available ... Permission denied` | Your user is not in `dialout` yet: log out and in, or reboot (Step 2.2) |

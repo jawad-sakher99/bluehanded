@@ -26,10 +26,10 @@ So every packet is signed with a **team key**, in both directions:
 
 | Packet | Signed by | Checked by | Also checked |
 |---|---|---|---|
-| Beacon (settings), central → nodes | central | every node | newer than the last beacon (counter), so an old beacon cannot be replayed |
-| Scan / heartbeat, node → central | node | central, before anything reaches the Pi | echoes one of the central's last 5 beacons (~10 s), so recorded packets cannot be replayed later |
+| Beacon (settings), central → nodes | central | every node | newer than the last beacon (power-up number, then counter), so an old beacon cannot be replayed |
+| Scan / heartbeat, node → central | node | central, before anything reaches the Pi | echoes one of the central's last 5 beacons (~10 s) and is not a copy of a packet already forwarded, so recorded packets cannot be replayed |
 
-How it works (`esp32-node/include/espnow_link.h`): after the JSON, each packet carries the central's random power-up id (4 bytes), a beacon counter (4 bytes) and the first 16 bytes of HMAC-SHA256(key, JSON + id + counter). A wrong or missing signature is dropped. The JSON itself is not encrypted: the scan data is not secret, it only must not be forged.
+How it works (`esp32-node/include/espnow_link.h`): after the JSON, each packet carries the central's power-up number (4 bytes), a beacon counter (4 bytes) and the first 16 bytes of HMAC-SHA256(key, sender MAC + JSON + number + counter). A wrong or missing signature is dropped. Because the sender's MAC is signed, a valid packet re-sent from another board fails the check, so nobody can redirect the nodes to a relay. The JSON itself is not encrypted: the scan data is not secret, it only must not be forged.
 
 **Set the key:** Step 3.2. In short: make 32 random bytes, put them in `esp32-node/include/link_key.h` (copied from `link_key.example.h`), use the same file for the central and every node. `link_key.h` is in `.gitignore`.
 
@@ -42,7 +42,8 @@ How it works (`esp32-node/include/espnow_link.h`): after the JSON, each packet c
 **What it does not stop:**
 
 - **Radio jamming** or flooding channel 1: nodes then show **offline** on the dashboard within 30 s. Treat it as an incident.
-- A short gap after the central restarts: nodes accept the restarted central's new power-up id only after 10 s without beacons, so a recording of an old central cannot take over a live one.
+- **Replacing the central board:** the central keeps a power-up number in its flash that goes up on every restart, and nodes follow only a higher number, so recordings of old beacons never beat the live central and a restart is picked up at once. A **new** board starts again from 1: nodes accept it after the old central has been silent for 60 s. Someone replaying old beacons during such a minute of silence can only keep nodes waiting until the real central comes back.
+- **Duplicate check limit:** the central remembers the last 128 packets; a replay older than that is still rejected by the 10 s beacon window.
 - Students' own BLE devices are still only *detected*: alerts are warnings that a proctor checks physically (report 7.2).
 
 **Watching for attacks:** the central prints `{"central":"rejected","bad_tag":N,"too_old":M,...}` every 10 s when it dropped packets, and the server logs it as a warning (`journalctl -u bluehanded`). `bad_tag` means a board with another key or a forged packet; `too_old` means a node far from the central or a replay. To find the sender, stop the service and watch the raw lines with miniterm (Step 3.5).

@@ -39,7 +39,7 @@
 
 static const char* FW_VERSION = "2.1.0";
 static const size_t MAX_MSG = 1400;     // + LINK_OVERHEAD; ESP-NOW v2 carries up to 1470 bytes
-static const uint32_t NEW_BOOT_AFTER_MS = 10000;  // accept a rebooted central only after this silence
+static const uint32_t REPLACED_CENTRAL_AFTER_MS = 60000;  // accept a lower power-up number only after this silence
 static const uint32_t HEARTBEAT_MS = 10000;
 static const size_t MAX_TRACKED = 150;  // protects RAM in a crowded room
 static const size_t MAX_NAME = 29;      // keeps one device well inside one packet
@@ -180,11 +180,12 @@ void handleBeacon() {
 
   size_t payloadLen;
   uint32_t boot, counter;
-  if (!linkVerify(buf, len, &payloadLen, &boot, &counter)) return;  // not signed with our key
-  // Replay check: one central power-up must count up. A new power-up id is only taken
-  // when the current central has been silent, so recorded old beacons cannot take over.
-  bool fresh = !haveCentral || (boot == centralBoot ? counter > centralCounter
-                                                    : millis() - lastBeaconMs > NEW_BOOT_AFTER_MS);
+  if (!linkVerify(from, buf, len, &payloadLen, &boot, &counter)) return;  // not signed by `from` with our key
+  // Replay check: power-up number, then beacon number, must go up. So recorded beacons
+  // never beat the live central. A lower power-up number is a replaced central board
+  // (new flash): taken only after the current one has been silent for a minute.
+  bool fresh = !haveCentral || boot > centralBoot || (boot == centralBoot && counter > centralCounter) ||
+               millis() - lastBeaconMs > REPLACED_CENTRAL_AFTER_MS;
   if (!fresh) return;
   buf[payloadLen] = 0;
   JsonDocument doc;

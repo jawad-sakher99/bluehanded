@@ -17,6 +17,7 @@
 // reach the Pi. It does not parse the node messages; the server does.
 
 #include <Arduino.h>
+#include <Preferences.h>
 
 #include <atomic>
 
@@ -26,6 +27,9 @@ static const uint32_t BEACON_MS = 2000;
 static const uint32_t BEACON_WINDOW = 5;  // node packets may echo a beacon up to ~10 s old
 static const uint32_t REPORT_MS = 10000;
 static const size_t RX_QUEUE_LEN = 16;
+// shortcut: duplicates are caught only among the last RECENT tags; raise it if more than
+// ~RECENT packets arrive per BEACON_WINDOW (about 6 nodes sending 4+ packets per scan).
+static const size_t RECENT = 128;
 
 struct Packet {
   uint8_t mac[6];
@@ -38,7 +42,9 @@ static QueueHandle_t rxQueue;
 static std::atomic<uint32_t> dropped{0};
 static uint32_t badTag = 0, tooOld = 0, lastReport = 0;
 
-static uint32_t bootId;            // random per power-up, so old beacons cannot be replayed
+static uint32_t bootId;            // power-up number, stored in flash, only goes up
+static uint8_t recentTags[RECENT][LINK_TAG];  // replays inside the window carry the same tag
+static size_t recentNext = 0;
 static uint32_t beaconCounter = 0;
 
 static char config[200] = "{}";  // last config line from the Pi, re-broadcast as beacon
@@ -66,14 +72,22 @@ static void broadcastConfig() {
   lastBeacon = millis();
 }
 
+static bool seenBefore(const uint8_t* tag) {
+  for (auto& t : recentTags)
+    if (memcmp(t, tag, LINK_TAG) == 0) return true;
+  memcpy(recentTags[recentNext], tag, LINK_TAG);
+  recentNext = (recentNext + 1) % RECENT;
+  return false;
+}
+
 static void forward(Packet& p) {
   size_t len;
   uint32_t boot, counter;
-  if (!linkVerify(p.data, p.len, &len, &boot, &counter)) {
+  if (!linkVerify(p.mac, p.data, p.len, &len, &boot, &counter)) {
     badTag++;  // other key, other device, or forged
     return;
   }
-  if (boot != bootId || beaconCounter - counter > BEACON_WINDOW) {
+  if (boot != bootId || beaconCounter - counter > BEACON_WINDOW || seenBefore(p.data + p.len - LINK_TAG)) {
     tooOld++;  // replayed, or echoes a beacon from before our last reset
     return;
   }
@@ -118,13 +132,17 @@ void setup() {
   Serial.begin(115200);
   rxQueue = xQueueCreate(RX_QUEUE_LEN, sizeof(Packet));
   espnowBegin(onRecv);
-  bootId = esp_random();  // true random once the radio is on
+  Preferences prefs;
+  prefs.begin("central", false);
+  bootId = prefs.getUInt("boot", 0) + 1;  // nodes trust beacons only from the highest number
+  prefs.putUInt("boot", bootId);
+  prefs.end();
   espnowAddPeer(BROADCAST_ADDR);
   uint32_t version = 0;
   esp_now_get_version(&version);
   // The server pushes the config when it sees this line (e.g. after the central resets).
-  Serial.printf("\n{\"central\":\"ready\",\"mac\":\"%s\",\"channel\":%d,\"espnow_version\":%u}\n",
-                WiFi.macAddress().c_str(), ESPNOW_CHANNEL, (unsigned)version);
+  Serial.printf("\n{\"central\":\"ready\",\"mac\":\"%s\",\"channel\":%d,\"espnow_version\":%u,\"boot\":%u}\n",
+                WiFi.macAddress().c_str(), ESPNOW_CHANNEL, (unsigned)version, (unsigned)bootId);
   broadcastConfig();
 }
 
