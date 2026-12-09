@@ -25,6 +25,7 @@ log = logging.getLogger(__name__)
 
 # ESP-NOW is unauthenticated: anyone nearby can send packets, so node ids are checked here.
 NODE_ID = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+MAX_LINE = 4096  # longest real line is ~1.5 KB (one 1470-byte ESP-NOW packet plus the wrapper)
 
 
 class SerialIngest:
@@ -66,10 +67,15 @@ class SerialIngest:
                 self.ser = self._open()
                 log.info("Central connected on %s", port)
                 self.push_node_config(self.engine.settings)
+                buf = b""
                 while not self._stop.is_set():
-                    line = self.ser.readline()
-                    if line:
-                        self.handle_line(line)
+                    # readline() returns a partial line when its timeout ends mid-line: keep it.
+                    buf += self.ser.readline()
+                    if buf.endswith(b"\n"):
+                        self.handle_line(buf)
+                        buf = b""
+                    elif len(buf) > MAX_LINE:
+                        buf = b""  # noise without newlines
             except (serial.SerialException, OSError) as e:
                 if not self._stop.is_set():
                     log.warning("Central not available on %s (%s), retrying in 3 s", port, e)

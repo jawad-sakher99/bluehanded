@@ -73,3 +73,26 @@ def test_status_fields_from_radio_are_typed(ingest):
     node = ingest.engine.db.one("SELECT * FROM nodes WHERE id='node-1'")
     assert node["online"] == 1
     assert node["wifi_rssi"] is None and node["uptime_s"] is None and node["firmware"] == "x" * 16
+
+
+def test_line_split_by_readline_timeout_is_joined(ingest):
+    # pyserial's readline() returns half a line when its timeout ends mid-line.
+    full = line({"t": "scan", "node": "node-1", "seq": 1, "devices": [{"mac": "aa:bb:cc:00:00:01", "rssi": -60}]})
+    chunks = [full[:20], full[20:], b"x" * 5000, b""]
+
+    class Port:
+        def readline(self):
+            if not chunks:
+                ingest._stop.set()
+                return b""
+            return chunks.pop(0)
+
+        def write(self, data):
+            pass
+
+        def close(self):
+            pass
+
+    ingest._open = lambda: Port()
+    ingest._run()
+    assert "aa:bb:cc:00:00:01" in ingest.engine.devices
