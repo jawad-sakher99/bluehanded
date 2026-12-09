@@ -249,21 +249,25 @@ def create_app(engine: Engine, config: dict) -> Flask:
         if fmt == "csv":
             buf = io.StringIO()
             w = csv.writer(buf)
-            w.writerow(["Session", s["name"], "Room", s["room"], "Started", iso(s["started_at"]),
+
+            def row(cells):
+                w.writerow([_csv_safe(c) for c in cells])
+
+            row(["Session", s["name"], "Room", s["room"], "Started", iso(s["started_at"]),
                         "Ended", iso(s["ended_at"])])
-            w.writerow([])
-            w.writerow(["alert_id", "time", "mac", "name", "severity", "reason", "x_m", "y_m", "nearest_node",
+            row([])
+            row(["alert_id", "time", "mac", "name", "severity", "reason", "x_m", "y_m", "nearest_node",
                         "nearest_distance_m", "rssi_dbm", "status", "verified_by", "verified_at", "note"])
             for a in alerts:
-                w.writerow([a["id"], iso(a["created_at"]), a["mac"], a["name"] or "", a["severity"], a["reason"],
+                row([a["id"], iso(a["created_at"]), a["mac"], a["name"] or "", a["severity"], a["reason"],
                             _r(a["x"]), _r(a["y"]), a["nearest_node"] or "", _r(a["nearest_distance"]),
                             _r(a["rssi"]), a["status"], a["verified_by"] or "", iso(a["verified_at"]),
                             a["note"] or ""])
-            w.writerow([])
-            w.writerow(["mac", "name", "audio", "audio_reason", "first_seen", "last_seen", "suspicious",
+            row([])
+            row(["mac", "name", "audio", "audio_reason", "first_seen", "last_seen", "suspicious",
                         "last_x_m", "last_y_m"])
             for d in devices:
-                w.writerow([d["mac"], d["name"] or "", d["is_audio"], d["audio_reason"] or "", iso(d["first_seen"]),
+                row([d["mac"], d["name"] or "", d["is_audio"], d["audio_reason"] or "", iso(d["first_seen"]),
                             iso(d["last_seen"]), d["suspicious"], _r(d["x"]), _r(d["y"])])
             return Response(buf.getvalue(), mimetype="text/csv", headers={
                 "Content-Disposition": f"attachment; filename=bluehanded-session-{session_id}.csv"})
@@ -312,6 +316,13 @@ def create_app(engine: Engine, config: dict) -> Flask:
         socketio.emit("snapshot", engine.snapshot(), to=request.sid)
 
     return app
+
+
+def _csv_safe(v):
+    """Device names come from students' own BLE adverts: stop spreadsheets from running them as formulas."""
+    if isinstance(v, str) and v[:1] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + v
+    return v
 
 
 def _r(v, nd=2):

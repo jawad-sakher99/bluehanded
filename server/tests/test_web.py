@@ -108,3 +108,16 @@ def test_socketio_snapshot(app):
 def test_socketio_rejects_anonymous(app):
     sc = socketio.test_client(app)
     assert not sc.is_connected()
+
+
+def test_csv_export_neutralises_formula_names(app):
+    # A student can name a BLE device "=HYPERLINK(...)": Excel must not run it.
+    e = app.engine
+    e.handle_scan("node-1", {"seq": 1, "devices": [{"mac": "aa:bb:cc:00:00:09", "rssi": -55,
+                                                    "name": '=HYPERLINK("http://x","y")'}]})
+    e.tick()
+    c = app.test_client()
+    login(c, "admin", "adminpass123")
+    sid = c.get("/api/state").get_json()["session"]["id"]
+    body = c.get(f"/admin/export/{sid}.csv").data.decode()
+    assert "'=HYPERLINK" in body and ',=HYPERLINK' not in body and ',"=HYPERLINK' not in body
