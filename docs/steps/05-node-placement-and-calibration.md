@@ -7,7 +7,9 @@
 
 1. Stand at the front of the hall (whiteboard / invigilator desk), facing the students.
 2. The **front-left corner** is (0, 0). `x` grows to the right, `y` grows towards the back.
-3. Measure width (x) and depth (y) in metres. Put them in `config.toml` `[room]` and restart the service.
+3. Measure width (x) and depth (y) in metres. In the dashboard open **Admin → Halls**, type a name, the width and the height, and click **Add hall** (or edit the existing one and **Save**). Each hall keeps its own size, node positions and calibration. Click **Activate** to make it the hall the server works with; this takes effect at once and needs no restart.
+   - The same ESP32 boards can be moved between halls. Activate the hall you are in, then do 5.2 and 5.3 for that hall once. Switching back later restores that hall's positions and calibration.
+   - If an exam session already has data, activating another hall asks to end that session and starts a new one in the new hall.
 
 ## 5.2 Place the nodes
 
@@ -20,7 +22,7 @@ Rules of thumb:
 - Every point where a student sits should be within ~6 m of at least three nodes.
 - Note each node's exact position with the tape measure.
 
-In the dashboard: **Admin → Nodes**, enter x and y for each node id, tick **Enabled**, Save. The map updates at once.
+In the dashboard: **Admin → Nodes** (the title shows which hall you are editing), enter x and y for each node id, tick **Enabled**, Save. The map updates at once. A board that was never placed in this hall shows as not enabled at (0, 0) until you do this.
 
 Example for a 15 × 10 m hall with 6 nodes:
 
@@ -41,12 +43,12 @@ You need: one node, a test device (use the type you most want to catch: a BLE ea
 
 Note: many earbuds only advertise when they are out of the case and **not** connected to a phone. Disconnect them from the phone, or use the phone itself.
 
-1. Admin → **Path loss calibration**.
+1. Make sure the right hall is active (top bar), then Admin → **Path loss calibration**. Points and the fitted model are saved to the active hall only.
 2. Hold the device at **1 m** from the node, at the node's height, with a clear line of sight. Wait 20 s.
 3. Choose the node, paste the MAC, type `1`, keep `15` seconds, click **Record point**. The table shows the mean RSSI and the number of samples (you want 10+ samples).
 4. Repeat at **2, 3, 4, 6, 8 m** (and further if the hall is big).
 5. Repeat the whole series on a second node in a different part of the room if you have time. More points from different places give a better average.
-6. Click **Fit model**. The new RSSI at 1 m and n are saved and used immediately. A realistic n indoors is 2 to 4; the dashboard refuses values outside 1–6.
+6. Click **Fit model**. The new RSSI at 1 m and n are saved to the active hall and used immediately (you can also type them by hand in **Admin → Halls**). A realistic n indoors is 2 to 4; the dashboard refuses values outside 1–6.
 
 Offline alternative (for your report): record pairs by hand and run
 
