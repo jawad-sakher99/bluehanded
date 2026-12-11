@@ -1,0 +1,41 @@
+{% extends "base.html" %}
+{% block title %}Survey · Blue-Handed{% endblock %}
+{% block body %}
+<section class="card">
+  <h2>Fingerprint survey: {{ hall.name }}</h2>
+  <p class="hint">Stand at a known point with a test device that is advertising (a phone). Enter its MAC and your position in metres from the front-left corner, wait 15 s, click <b>Record point</b>. A node that heard nothing is stored as -100 dBm. Spread 12 or more points over the hall, then switch the method to <b>fingerprint</b> in Admin → Halls if the comparison below favours it.</p>
+  <form method="post" action="{{ url_for('admin_survey') }}" class="row">
+    <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="action" value="record">
+    <input name="mac" placeholder="aa:bb:cc:dd:ee:ff" required>
+    <input name="x" type="number" step="0.1" min="0" max="{{ hall.width }}" placeholder="x (m)" required class="num">
+    <input name="y" type="number" step="0.1" min="0" max="{{ hall.height }}" placeholder="y (m)" required class="num">
+    <input name="seconds" type="number" value="15" min="3" class="num" title="average the last N seconds">
+    <button class="primary">Record point</button>
+  </form>
+  <table>
+    <tr><th>#</th><th>x (m)</th><th>y (m)</th>{% for n in nodes %}<th>{{ n.id }} (dBm)</th>{% endfor %}<th></th></tr>
+    {% for p in points %}
+    <tr><td>{{ loop.index }}</td><td>{{ p.x }}</td><td>{{ p.y }}</td>
+      {% for n in nodes %}<td>{{ p.vector.get(n.id, -100) }}</td>{% endfor %}
+      <td><form method="post" action="{{ url_for('admin_survey') }}"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="action" value="delete"><input type="hidden" name="id" value="{{ p.id }}"><button class="link">Delete</button></form></td></tr>
+    {% else %}<tr><td colspan="{{ 4 + nodes|length }}" class="empty">No points yet.</td></tr>{% endfor %}
+  </table>
+  <form method="post" action="{{ url_for('admin_survey') }}" onsubmit="return confirm(this.dataset.confirm)" data-confirm="Delete all survey points of this hall?">
+    <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="action" value="clear"><button class="link danger-text">Clear all points</button></form>
+</section>
+
+<section class="card">
+  <h2>WLS vs fingerprinting (leave-one-out)</h2>
+  {% if result %}
+  <p class="hint">Each point is predicted from the other points (fingerprint) or from its own RSSI with the hall's path loss model (WLS). Zone accuracy = the predicted zone is the true zone.</p>
+  <table>
+    <tr><th>Method</th><th>Points</th><th>Mean error (m)</th><th>Zone accuracy</th></tr>
+    {% for name, label in [('wls', 'WLS (path loss model)'), ('fingerprint', 'Fingerprint (kNN, k = ' ~ hall.knn_k ~ ')')] %}
+    {% set r = result[name] %}
+    <tr><td>{{ label }}</td>{% if r %}<td>{{ r.n }}</td><td>{{ '%.2f'|format(r.mean_error_m) }}</td><td>{{ '%.0f'|format(r.zone_accuracy * 100) }} %</td>{% else %}<td colspan="3">no result</td>{% endif %}</tr>
+    {% endfor %}
+  </table>
+  <p class="hint">Active method of this hall: <b>{{ hall.method }}</b>. Points are measured while you stand still, so these numbers are optimistic for moving people.</p>
+  {% else %}<p class="empty">Record at least 4 points to compare the methods.</p>{% endif %}
+</section>
+{% endblock %}

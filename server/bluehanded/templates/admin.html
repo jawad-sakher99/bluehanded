@@ -76,6 +76,25 @@
       <td></td><td></td><td><button form="hall-form-new" class="primary">Add hall</button></td>
     </tr>
   </table>
+  <h3>Localization of {{ hall.name }} <small>(active hall)</small></h3>
+  <form method="post" action="{{ url_for('admin_halls') }}" class="grid-form">
+    {{ csrf_field() }}<input type="hidden" name="action" value="params"><input type="hidden" name="id" value="{{ hall.id }}">
+    <label>Method<select name="method">{% for m in ['wls', 'fingerprint'] %}<option value="{{ m }}" {% if hall.method == m %}selected{% endif %}>{{ m }}</option>{% endfor %}</select><small>wls = distances from the path loss model. fingerprint = needs a survey (see below).</small></label>
+    <label>Zone rows<input name="zone_rows" type="number" min="0" max="50" value="{{ hall.zone_rows }}"><small>0 = automatic (cells of about 3 m). Now: {{ room.zone_rows }} rows × {{ room.zone_cols }} columns.</small></label>
+    <label>Zone columns<input name="zone_cols" type="number" min="0" max="50" value="{{ hall.zone_cols }}"><small>Match the seat columns if you like.</small></label>
+    <label>Outlier ratio<input name="outlier_ratio" type="number" step="0.1" min="1.5" max="10" value="{{ hall.outlier_ratio }}"><small>A node is dropped when its residual is this many times the median (and above 1.5 m).</small></label>
+    <label>Position Kalman q (m/s²)<input name="pos_q" type="number" step="0.01" min="0.01" max="5" value="{{ hall.pos_q }}"><small>Higher follows a moving device faster.</small></label>
+    <label>Position Kalman r (m)<input name="pos_r" type="number" step="0.1" min="0.1" max="10" value="{{ hall.pos_r }}"><small>Higher smooths more.</small></label>
+    <label>Zone margin (m)<input name="zone_margin_m" type="number" step="0.1" min="0" max="3" value="{{ hall.zone_margin_m }}"><small>Switch zone at once when this far inside the new cell...</small></label>
+    <label>Zone confirmations<input name="zone_confirm" type="number" min="1" max="20" value="{{ hall.zone_confirm }}"><small>...or after this many updates in it.</small></label>
+    <label>kNN k<input name="knn_k" type="number" min="1" max="10" value="{{ hall.knn_k }}"><small>Fingerprint neighbours.</small></label>
+    <div><button class="primary">Save localization settings</button></div>
+  </form>
+  <div class="row">
+    <form method="post" action="{{ url_for('admin_halls') }}">{{ csrf_field() }}<input type="hidden" name="action" value="autocal"><input type="hidden" name="id" value="{{ hall.id }}"><button>Auto-calibrate n</button></form>
+    <a href="{{ url_for('admin_survey') }}">Fingerprint survey and method comparison</a>
+  </div>
+  <p class="hint">Auto-calibrate n fits the path loss exponent from the beacons the nodes hear from each other (needs 3 or more placed nodes, running for a minute or two). It never changes RSSI at 1 m: measure that with a real phone and type it above.</p>
   <p class="hint">A hall can only be deleted when it is not active and has no exam sessions. The RSSI and n of a new hall start from the active hall's values; calibrate it after you activate it. The calibration section below always saves to the active hall.</p>
 </section>
 

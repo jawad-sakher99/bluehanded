@@ -14,7 +14,7 @@ from flask import (Flask, Response, abort, flash, jsonify, redirect, render_temp
 from flask_socketio import SocketIO, disconnect
 from werkzeug.security import check_password_hash, generate_password_hash
 
-from .db import Database
+from .db import HALL_PARAMS, Database
 from .engine import Engine, norm_mac
 from .rssi import fit_path_loss
 
@@ -153,6 +153,13 @@ def create_app(engine: Engine, config: dict) -> Flask:
             if action == "save":
                 h = engine.update_hall(hall_id, *fields)
                 return back(f"Hall '{h['name']}' saved", anchor="#halls")
+            if action == "params":
+                h = engine.update_hall_params(hall_id, **{k: f.get(k) for k in HALL_PARAMS})
+                return back(f"Localization settings of '{h['name']}' saved", anchor="#halls")
+            if action == "autocal":
+                r = engine.auto_calibrate_n()
+                return back(f"Auto-calibrated n = {r['n']} (R² = {r['r2']}, {r['pairs']} node pairs)",
+                            anchor="#halls")
             if action == "activate":
                 h = engine.set_active_hall(hall_id, end_session=f.get("end_session") == "1")
                 return back(f"Hall '{h['name']}' is now active", anchor="#halls")
@@ -162,6 +169,29 @@ def create_app(engine: Engine, config: dict) -> Flask:
         except (KeyError, ValueError) as e:
             return back(f"Hall not saved: {e}" if isinstance(e, ValueError) else "Missing field", "error", "#halls")
         return back("Unknown action", "error", "#halls")
+
+    @app.route("/admin/survey", methods=["GET", "POST"])
+    @login_required("admin")
+    def admin_survey():
+        """Fingerprint survey of the active hall and the WLS vs fingerprint comparison."""
+        if request.method == "POST":
+            f = request.form
+            try:
+                if f.get("action") == "record":
+                    r = engine.record_fingerprint(f["mac"], float(f["x"]), float(f["y"]),
+                                                  float(f.get("seconds") or 15))
+                    flash(f"Point recorded ({r['points']} points in this hall)", "ok")
+                elif f.get("action") == "delete":
+                    engine.delete_fingerprints(int(f["id"]))
+                elif f.get("action") == "clear":
+                    engine.delete_fingerprints()
+            except (KeyError, ValueError) as e:
+                flash("Missing or invalid number" if isinstance(e, KeyError) else str(e), "error")
+            return redirect(url_for("admin_survey"))
+        points = engine.fingerprints
+        return render_template("survey.html", hall=engine.hall, points=points,
+                               nodes=[n for n in engine.node_list() if n["enabled"]],
+                               result=engine.evaluate_methods() if len(points) >= 4 else None)
 
     @app.route("/admin/nodes", methods=["POST"])
     @login_required("admin")
@@ -281,19 +311,20 @@ def create_app(engine: Engine, config: dict) -> Flask:
             w.writerow(["Session", s["name"], "Hall", s["hall"], "Started", iso(s["started_at"]),
                         "Ended", iso(s["ended_at"])])
             w.writerow([])
-            w.writerow(["alert_id", "time", "mac", "name", "severity", "reason", "x_m", "y_m", "nearest_node",
+            w.writerow(["alert_id", "time", "mac", "name", "severity", "reason", "x_m", "y_m", "nearest_node", "zone",
                         "nearest_distance_m", "rssi_dbm", "status", "verified_by", "verified_at", "note"])
             for a in alerts:
                 w.writerow([a["id"], iso(a["created_at"]), a["mac"], a["name"] or "", a["severity"], a["reason"],
-                            _r(a["x"]), _r(a["y"]), a["nearest_node"] or "", _r(a["nearest_distance"]),
+                            _r(a["x"]), _r(a["y"]), a["nearest_node"] or "", a["zone"] or "",
+                            _r(a["nearest_distance"]),
                             _r(a["rssi"]), a["status"], a["verified_by"] or "", iso(a["verified_at"]),
                             a["note"] or ""])
             w.writerow([])
             w.writerow(["mac", "name", "audio", "audio_reason", "first_seen", "last_seen", "suspicious",
-                        "last_x_m", "last_y_m"])
+                        "last_x_m", "last_y_m", "zone"])
             for d in devices:
                 w.writerow([d["mac"], d["name"] or "", d["is_audio"], d["audio_reason"] or "", iso(d["first_seen"]),
-                            iso(d["last_seen"]), d["suspicious"], _r(d["x"]), _r(d["y"])])
+                            iso(d["last_seen"]), d["suspicious"], _r(d["x"]), _r(d["y"]), d["zone"] or ""])
             return Response(buf.getvalue(), mimetype="text/csv", headers={
                 "Content-Disposition": f"attachment; filename=bluehanded-session-{session_id}.csv"})
         abort(404)
