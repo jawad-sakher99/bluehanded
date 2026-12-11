@@ -1,8 +1,9 @@
-"""Device localization from per-node distance estimates (report 4.5).
+"""Device localization from per-node distance estimates (report 4.5, design: docs/localization-design.md).
 
-- 3+ nodes: linearised weighted least squares, refined with Gauss-Newton.
-- 2 nodes: weighted point on the line between the two nodes.
-- 1 node: the node position, with the distance as the uncertainty radius.
+- 3+ nodes: weighted least squares  x* = argmin sum_i w_i (||x - p_i|| - d_i)^2,  w_i = k_i / d_i^2,
+  solved with damped Gauss-Newton (Levenberg-Marquardt, the idea of Yazan's patch), inside the area around
+  the strongest node, after dropping nodes whose residual is far above the others.
+- Fewer than 3 usable nodes: no x,y solve. The result is the strongest node's position, marked approximate.
 """
 
 from __future__ import annotations
@@ -11,6 +12,14 @@ from dataclasses import dataclass
 
 import numpy as np
 
+D_FLOOR = 0.3  # m: a node at ~0 m must not take all the weight
+OUTLIER_MIN_M = 1.5  # a node is only dropped if its residual is also larger than this
+NEIGHBOURS = 2  # the strongest node plus this many nearest nodes bound the search area
+REGION_PAD_M = 2.0
+LM_ITERS = 25
+COLLINEAR_RATIO = 0.05  # second/first singular value of the node layout below which nodes are "in a line"
+COLLINEAR_MIN_ERROR_M = 2.0
+
 
 @dataclass
 class Anchor:
@@ -18,7 +27,8 @@ class Anchor:
     x: float
     y: float
     distance: float  # estimated distance from this node (m)
-    rssi: float  # filtered RSSI, used for weighting
+    rssi: float  # filtered RSSI: the strongest node is the start of the search
+    count: int = 1  # samples behind the median of this link (k_i)
 
 
 @dataclass
@@ -31,98 +41,123 @@ class Position:
     raw_y: float
     nearest_node: str
     nearest_distance: float
+    approximate: bool = False  # True: fewer than 3 nodes, x,y is only the strongest node
+    rms: float = 0.0  # weighted RMS residual of the fit (m); measurement noise of the position Kalman
+    used: tuple = ()  # ids of the nodes that took part in the final fit
 
 
-def _weights(anchors: list[Anchor]) -> np.ndarray:
-    # Stronger signal => closer => RSSI is more reliable. Weight ~ 1/d^2.
-    d = np.array([max(a.distance, 0.3) for a in anchors])
-    return 1.0 / d**2
+def weights(anchors: list[Anchor]) -> np.ndarray:
+    """w_i = k_i / d_i^2: more samples and a stronger (closer) signal weigh more."""
+    k = np.array([max(a.count, 1) for a in anchors], dtype=float)
+    d = np.array([max(a.distance, D_FLOOR) for a in anchors])
+    return k / d**2
 
 
-def _wls(anchors: list[Anchor]) -> np.ndarray:
-    """Linearise the circle equations against the last anchor and solve WLS."""
-    p = np.array([[a.x, a.y] for a in anchors])
-    d = np.array([a.distance for a in anchors])
-    w = _weights(anchors)
-    ref = len(anchors) - 1
-    xr, yr, dr = p[ref, 0], p[ref, 1], d[ref]
-    a_rows, b_rows, w_rows = [], [], []
-    for i in range(ref):
-        xi, yi, di = p[i, 0], p[i, 1], d[i]
-        a_rows.append([2 * (xr - xi), 2 * (yr - yi)])
-        b_rows.append(di**2 - dr**2 - xi**2 + xr**2 - yi**2 + yr**2)
-        w_rows.append(min(w[i], w[ref]))
-    a = np.array(a_rows)
-    b = np.array(b_rows)
-    sw = np.sqrt(np.array(w_rows))
-    sol, *_ = np.linalg.lstsq(a * sw[:, None], b * sw, rcond=None)
-    return sol
+def _search_box(anchors: list[Anchor]) -> tuple[float, float, float, float]:
+    """Bounding box of the strongest node and its nearest nodes, grown by max(2 m, 1.25 d_strongest)."""
+    s = max(anchors, key=lambda a: a.rssi)
+    others = sorted((a for a in anchors if a is not s), key=lambda a: np.hypot(a.x - s.x, a.y - s.y))
+    group = [s] + others[:NEIGHBOURS]
+    pad = max(REGION_PAD_M, 1.25 * s.distance)
+    xs, ys = [a.x for a in group], [a.y for a in group]
+    return min(xs) - pad, min(ys) - pad, max(xs) + pad, max(ys) + pad
 
 
-def _gauss_newton(anchors: list[Anchor], start: np.ndarray, iters: int = 10) -> np.ndarray:
-    """Iteratively minimise sum w_i (||x - p_i|| - d_i)^2 (Taylor series method)."""
-    p = np.array([[a.x, a.y] for a in anchors])
-    d = np.array([a.distance for a in anchors])
-    w = _weights(anchors)
-    x = start.astype(float).copy()
+def _lm(p: np.ndarray, d: np.ndarray, w: np.ndarray, start: np.ndarray, box, iters: int = LM_ITERS) -> np.ndarray:
+    """Damped Gauss-Newton (Levenberg-Marquardt) minimising sum w_i (||x - p_i|| - d_i)^2 inside `box`."""
+    lo, hi = np.array(box[:2]), np.array(box[2:])
+
+    def cost(pt: np.ndarray) -> float:
+        r = np.linalg.norm(pt - p, axis=1) - d
+        return float(np.sum(w * r * r))
+
+    x = np.clip(start.astype(float), lo, hi)
+    cur = cost(x)
+    lam = 1e-2
     for _ in range(iters):
         diff = x - p
-        ranges = np.linalg.norm(diff, axis=1)
-        ranges = np.where(ranges < 1e-6, 1e-6, ranges)
-        j = diff / ranges[:, None]
+        ranges = np.maximum(np.linalg.norm(diff, axis=1), 1e-6)
+        jac = diff / ranges[:, None]
         r = ranges - d
-        jw = j * w[:, None]
-        h = j.T @ jw
-        if abs(np.linalg.det(h)) < 1e-9:
-            break
-        step = np.linalg.solve(h, jw.T @ r)
-        x = x - step
-        if np.linalg.norm(step) < 1e-4:
-            break
+        jw = jac * w[:, None]
+        try:
+            step = np.linalg.solve(jac.T @ jw + lam * np.eye(2), jw.T @ r)
+        except np.linalg.LinAlgError:
+            lam *= 10.0
+            continue
+        cand = np.clip(x - step, lo, hi)
+        c = cost(cand)
+        if c < cur:
+            moved = float(np.linalg.norm(cand - x))
+            x, cur, lam = cand, c, max(lam * 0.3, 1e-6)
+            if moved < 1e-4:
+                break
+        else:
+            lam = min(lam * 10.0, 1e6)
     return x
 
 
-def locate(anchors: list[Anchor], width: float, height: float) -> Position | None:
+def _collinear(p: np.ndarray) -> bool:
+    s = np.linalg.svd(p - p.mean(axis=0), compute_uv=False)
+    return s[0] < 1e-9 or s[1] / s[0] < COLLINEAR_RATIO
+
+
+def _off_line_start(p: np.ndarray, start: np.ndarray) -> np.ndarray:
+    """Collinear nodes: a start on their line can never leave it (the gradient across the line is 0),
+    so nudge it sideways; the solver then finds the real distance from the line (the sign stays unknown)."""
+    perp = np.linalg.svd(p - p.mean(axis=0))[2][1]
+    return start + 0.5 * perp
+
+
+def solve(anchors: list[Anchor], outlier_ratio: float = 3.0) -> tuple[np.ndarray, list[Anchor], float]:
+    """WLS fit with outlier rejection. Returns (x, anchors used, weighted rms residual). Needs 3+ anchors."""
+    box = _search_box(anchors)
+    used = list(anchors)
+    w = weights(used)
+    p0 = np.array([[a.x, a.y] for a in used])
+    start = np.average(p0, axis=0, weights=w)
+    if _collinear(p0):
+        start = _off_line_start(p0, start)
+    x = _lm(p0, np.array([a.distance for a in used]), w, start, box)
+    while len(used) > 3:
+        p = np.array([[a.x, a.y] for a in used])
+        d = np.array([a.distance for a in used])
+        r = np.abs(np.linalg.norm(x - p, axis=1) - d)
+        worst = int(np.argmax(r))
+        rest = np.median(np.delete(r, worst))
+        if r[worst] <= max(OUTLIER_MIN_M, outlier_ratio * max(rest, 0.3)):
+            break
+        del used[worst]
+        p, d, w = np.delete(p, worst, axis=0), np.delete(d, worst), np.delete(w, worst)
+        x = _lm(p, d, w, x, box)
+    p = np.array([[a.x, a.y] for a in used])
+    d = np.array([a.distance for a in used])
+    w = weights(used)
+    r = np.linalg.norm(x - p, axis=1) - d
+    return x, used, float(np.sqrt(np.sum(w * r * r) / np.sum(w)))
+
+
+def locate(anchors: list[Anchor], width: float, height: float, outlier_ratio: float = 3.0) -> Position | None:
     if not anchors:
         return None
     anchors = sorted(anchors, key=lambda a: a.distance)
     nearest = anchors[0]
 
-    if len(anchors) == 1:
-        x, y = nearest.x, nearest.y
-        err, method = nearest.distance, "nearest-node"
-    elif len(anchors) == 2:
-        a, b = anchors
-        # Point between the two nodes, closer to the stronger one.
-        t = a.distance / (a.distance + b.distance)
-        x = a.x + t * (b.x - a.x)
-        y = a.y + t * (b.y - a.y)
-        err, method = max(a.distance, 1.0), "two-node"
-    else:
-        try:
-            guess = _wls(anchors)
-        except np.linalg.LinAlgError:
-            guess = np.array([nearest.x, nearest.y])
-        if not np.all(np.isfinite(guess)):
-            guess = np.array([nearest.x, nearest.y])
-        sol = _gauss_newton(anchors, guess)
-        if not np.all(np.isfinite(sol)):
-            sol = guess
-        x, y = float(sol[0]), float(sol[1])
-        resid = [abs(np.hypot(x - an.x, y - an.y) - an.distance) for an in anchors]
-        err, method = float(max(0.5, np.sqrt(np.mean(np.square(resid))))), "trilateration"
+    if len(anchors) < 3:
+        strongest = max(anchors, key=lambda a: a.rssi)
+        return Position(x=strongest.x, y=strongest.y, raw_x=strongest.x, raw_y=strongest.y,
+                        error=max(strongest.distance, 1.0), method="approximate",
+                        nearest_node=nearest.node_id, nearest_distance=float(nearest.distance),
+                        approximate=True, used=(strongest.node_id,))
 
-    # Keep the drawn estimate on the floor plan, but remember the raw one.
-    raw_x, raw_y = float(x), float(y)
-    x = float(min(max(x, 0.0), width))
-    y = float(min(max(y, 0.0), height))
+    sol, used, rms = solve(anchors, outlier_ratio)
+    x, y = float(sol[0]), float(sol[1])
+    err, method = max(0.5, rms), "trilateration"
+    if _collinear(np.array([[a.x, a.y] for a in used])):
+        # The mirror position across the line cannot be known: the point is on the line, the error is large.
+        err, method = max(err, COLLINEAR_MIN_ERROR_M), "collinear"
     return Position(
-        x=x,
-        y=y,
-        raw_x=raw_x,
-        raw_y=raw_y,
-        error=float(err),
-        method=method,
-        nearest_node=nearest.node_id,
-        nearest_distance=float(nearest.distance),
-    )
+        x=float(min(max(x, 0.0), width)), y=float(min(max(y, 0.0), height)),
+        raw_x=x, raw_y=y, error=float(err), method=method,
+        nearest_node=nearest.node_id, nearest_distance=float(nearest.distance),
+        rms=rms, used=tuple(a.node_id for a in used))

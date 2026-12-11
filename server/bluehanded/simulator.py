@@ -1,7 +1,8 @@
 """Simulate ESP32 nodes and BLE devices so the whole system can run without hardware.
 
-Each simulated node produces the same JSON scan batches as the real firmware,
-using the path loss model plus Gaussian noise. Batches go either straight into
+Each simulated node produces the same JSON scan batches as the real firmware: several RSSI samples
+per scan window (path loss model, per-link shadowing, fast fading, occasional deep fades) reduced to
+their median, plus the node-to-node beacons it would hear. Batches go either straight into
 the engine (`serve --simulate`) or to an MQTT broker (`simulate` command), which
 also exercises Mosquitto and the MQTT ingest path.
 """
@@ -11,6 +12,7 @@ from __future__ import annotations
 import json
 import math
 import random
+import statistics
 import threading
 import time
 from dataclasses import dataclass
@@ -71,7 +73,8 @@ def default_nodes(width: float, height: float) -> list[dict]:
 class Simulator:
     def __init__(self, nodes: list[dict], devices: list[SimDevice], width: float, height: float,
                  model: PathLossModel | None = None, noise_db: float = 4.0, scan_seconds: float = 3.0,
-                 min_rssi: int = -90, seed: int | None = None, wall_loss_db: float = 6.0):
+                 min_rssi: int = -90, seed: int | None = None, wall_loss_db: float = 6.0,
+                 samples: int = 7, bias_db: float = 2.0, beacon_offset_db: float = -4.0):
         self.nodes = nodes
         self.devices = devices
         self.width, self.height = width, height
@@ -81,9 +84,27 @@ class Simulator:
         self.min_rssi = min_rssi
         self.wall_loss_db = wall_loss_db
         self.rng = random.Random(seed)
+        self.samples = samples  # advertisements heard per device and node in one scan window
+        self.bias_db = bias_db  # std of the fixed per-link shadowing (furniture, bodies, antenna)
+        self.beacon_offset_db = beacon_offset_db  # node beacons are a bit weaker than a phone at 1 m
+        self._bias: dict[tuple, float] = {}
         self.seq = 0
         self.t0 = time.time()
         self._stop = threading.Event()
+
+    def window(self, dist: float, link: tuple, offset: float = 0.0, samples: int | None = None) -> list[int]:
+        """RSSI samples one node keeps in a scan window (those below min_rssi are dropped, like the firmware)."""
+        bias = self._bias.setdefault(link, self.rng.gauss(0, self.bias_db) if self.bias_db else 0.0)
+        out = []
+        for _ in range(samples or self.samples):
+            r = self.model.rssi(dist) + offset + bias + self.rng.gauss(0, self.noise_db)
+            # Occasional deep fade (multipath, a body in the way).
+            if self.rng.random() < 0.05:
+                r -= self.rng.uniform(8, 15)
+            r = int(round(max(r, -100)))
+            if r >= self.min_rssi:
+                out.append(r)
+        return out
 
     def batch(self, node: dict, elapsed: float) -> dict:
         found = []
@@ -91,17 +112,13 @@ class Simulator:
             if elapsed < d.on_after:
                 continue
             dist = math.hypot(d.x - node["x"], d.y - node["y"])
-            rssi = self.model.rssi(dist) + d.tx_offset + self.rng.gauss(0, self.noise_db)
             # A device outside the hall is behind a wall.
-            if not (0 <= d.x <= self.width and 0 <= d.y <= self.height):
-                rssi -= self.wall_loss_db
-            # Occasional deep fade (multipath, a body in the way).
-            if self.rng.random() < 0.05:
-                rssi -= self.rng.uniform(8, 15)
-            rssi = int(round(max(rssi, -100)))
-            if rssi < self.min_rssi:
+            outside = not (0 <= d.x <= self.width and 0 <= d.y <= self.height)
+            got = self.window(dist, (d.mac, node["id"]), d.tx_offset - (self.wall_loss_db if outside else 0.0))
+            if not got:
                 continue
-            item = {"mac": d.mac, "rssi": rssi, "addr_type": "random" if int(d.mac[:2], 16) & 0x40 else "public"}
+            item = {"mac": d.mac, "rssi": int(round(statistics.median(got))), "max": max(got), "n": len(got),
+                    "addr_type": "random" if int(d.mac[:2], 16) & 0x40 else "public"}
             if d.name:
                 item["name"] = d.name
             if d.uuids:
@@ -112,7 +129,17 @@ class Simulator:
                 item["company_id"] = d.company_id
                 item["mfg_type"] = d.mfg_type
             found.append(item)
-        return {"node": node["id"], "seq": self.seq, "uptime": int(elapsed), "devices": found}
+        # Beacons of the other nodes (about one advertisement per 1.5 s).
+        beacons = []
+        for other in self.nodes:
+            if other["id"] == node["id"]:
+                continue
+            link = ("beacon", *sorted((node["id"], other["id"])))
+            got = self.window(math.hypot(other["x"] - node["x"], other["y"] - node["y"]), link,
+                              self.beacon_offset_db, max(1, int(self.scan_seconds / 1.5)))
+            if got:
+                beacons.append({"id": other["id"], "rssi": int(round(statistics.median(got))), "n": len(got)})
+        return {"node": node["id"], "seq": self.seq, "uptime": int(elapsed), "devices": found, "beacons": beacons}
 
     def step(self, sink: Sink, dt: float) -> None:
         elapsed = time.time() - self.t0

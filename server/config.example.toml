@@ -19,6 +19,8 @@ host = "0.0.0.0"
 port = 5000
 secret_key = ""             # leave empty to generate one at start (logs everyone out on restart)
 
+# Only the seed for the FIRST hall, used once when the database has no halls. After that, halls
+# (name, size, node positions, calibration) are managed in Admin > Halls and this section is ignored.
 [room]
 name = "Exam Hall"
 width = 12.0                # metres, x axis (left -> right, seen from the front)
@@ -27,8 +29,8 @@ height = 8.0                # metres, y axis (front -> back)
 # Defaults for the thresholds. After the first start you change them in
 # Admin > Thresholds, and the dashboard values win.
 [settings]
-rssi_at_1m = -60.0
-path_loss_n = 2.5
+rssi_at_1m = -60.0          # seed for the first hall only; each hall keeps its own after that
+path_loss_n = 2.5           # (same)
 kalman_q = 0.5
 kalman_r = 8.0
 node_min_rssi = -90
@@ -41,8 +43,8 @@ stale_s = 15
 audio_only = false
 retention_days = 7
 
-# Initial node positions (metres from the front-left corner). You can also
-# add and move nodes later in Admin > Nodes.
+# Initial node positions for the first hall (metres from the front-left corner). Later you add and
+# move nodes in Admin > Nodes, per hall.
 [[nodes]]
 id = "node-1"
 label = "Front left"

@@ -3,7 +3,7 @@
 {% macro csrf_field() %}<input type="hidden" name="csrf" value="{{ csrf }}">{% endmacro %}
 {% block body %}
 <nav class="subnav">
-  <a href="#sessions">Exam sessions</a><a href="#nodes">Nodes</a><a href="#settings">Thresholds</a>
+  <a href="#sessions">Exam sessions</a><a href="#halls">Halls</a><a href="#nodes">Nodes</a><a href="#settings">Thresholds</a>
   <a href="#calibration">Calibration</a><a href="#whitelist">Whitelist</a><a href="#users">Users</a>
 </nav>
 
@@ -16,10 +16,10 @@
     <button class="primary">Start new session</button>
   </form>
   <table>
-    <tr><th>#</th><th>Name</th><th>Started</th><th>Ended</th><th>Devices</th><th>Alerts</th><th>Export</th><th></th></tr>
+    <tr><th>#</th><th>Name</th><th>Hall</th><th>Started</th><th>Ended</th><th>Devices</th><th>Alerts</th><th>Export</th><th></th></tr>
     {% for s in sessions %}
     <tr>
-      <td>{{ s.id }}</td><td>{{ s.name }}{% if not s.ended_at %} <span class="tag on">active</span>{% endif %}</td>
+      <td>{{ s.id }}</td><td>{{ s.name }}{% if not s.ended_at %} <span class="tag on">active</span>{% endif %}</td><td>{{ s.hall or '' }}</td>
       <td class="ts" data-ts="{{ s.started_at }}"></td><td class="ts" data-ts="{{ s.ended_at or '' }}"></td>
       <td>{{ s.devices }}</td><td>{{ s.alerts }}</td>
       <td><a href="{{ url_for('export', session_id=s.id, fmt='csv') }}">CSV</a> · <a href="{{ url_for('export', session_id=s.id, fmt='json') }}">JSON</a></td>
@@ -36,9 +36,71 @@
   <p class="hint">Ended sessions older than {{ settings.retention_days }} days are deleted automatically.</p>
 </section>
 
+<section class="card" id="halls">
+  <h2>Halls</h2>
+  <p class="hint">One hall is active at a time. Each hall has its own size, node positions and path loss calibration; thresholds below are shared. Switching is instant, with no restart. If an exam session is running you must end it to switch.</p>
+  <table>
+    <tr><th>Name</th><th>Width (m)</th><th>Height (m)</th><th>RSSI at 1 m</th><th>n</th><th>Nodes placed</th><th>Sessions</th><th></th></tr>
+    {% for h in halls %}
+    {% set f = "hall-form-" ~ h.id %}
+    <tr>
+      <td><form id="{{ f }}" method="post" action="{{ url_for('admin_halls') }}">{{ csrf_field() }}<input type="hidden" name="id" value="{{ h.id }}"></form>
+        <input form="{{ f }}" name="name" value="{{ h.name }}" required maxlength="64">
+        {% if h.active %}<span class="tag on">active</span>{% endif %}</td>
+      <td><input form="{{ f }}" name="width" type="number" step="0.1" min="1" max="200" value="{{ h.width }}" class="num" required></td>
+      <td><input form="{{ f }}" name="height" type="number" step="0.1" min="1" max="200" value="{{ h.height }}" class="num" required></td>
+      <td><input form="{{ f }}" name="rssi_at_1m" type="number" step="0.1" value="{{ h.rssi_at_1m }}" class="num" required></td>
+      <td><input form="{{ f }}" name="path_loss_n" type="number" step="0.01" value="{{ h.path_loss_n }}" class="num" required></td>
+      <td>{{ h.nodes }}</td><td>{{ h.sessions }}</td>
+      <td class="row">
+        <button form="{{ f }}" name="action" value="save">Save</button>
+        {% if not h.active %}
+        <form method="post" action="{{ url_for('admin_halls') }}" data-confirm="Switch to hall '{{ h.name }}'? The running exam session '{{ active_session.name }}' (if it has data) will be ended and a new one starts in the new hall." onsubmit="return confirmSwitch(this)">
+          {{ csrf_field() }}<input type="hidden" name="action" value="activate"><input type="hidden" name="id" value="{{ h.id }}"><input type="hidden" name="end_session" value="">
+          <button class="primary">Activate</button></form>
+        {% if not h.sessions %}
+        <form method="post" action="{{ url_for('admin_halls') }}" data-confirm="Delete hall '{{ h.name }}' and its node positions and calibration points?" onsubmit="return confirm(this.dataset.confirm)">
+          {{ csrf_field() }}<input type="hidden" name="action" value="delete"><input type="hidden" name="id" value="{{ h.id }}">
+          <button class="link danger-text">Delete</button></form>
+        {% endif %}{% endif %}
+      </td>
+    </tr>
+    {% endfor %}
+    <tr>
+      <td><form id="hall-form-new" method="post" action="{{ url_for('admin_halls') }}">{{ csrf_field() }}<input type="hidden" name="action" value="create"></form>
+        <input form="hall-form-new" name="name" placeholder="Hall B" required maxlength="64"></td>
+      <td><input form="hall-form-new" name="width" type="number" step="0.1" min="1" max="200" required class="num"></td>
+      <td><input form="hall-form-new" name="height" type="number" step="0.1" min="1" max="200" required class="num"></td>
+      <td><input form="hall-form-new" name="rssi_at_1m" type="number" step="0.1" value="{{ hall.rssi_at_1m }}" class="num" required></td>
+      <td><input form="hall-form-new" name="path_loss_n" type="number" step="0.01" value="{{ hall.path_loss_n }}" class="num" required></td>
+      <td></td><td></td><td><button form="hall-form-new" class="primary">Add hall</button></td>
+    </tr>
+  </table>
+  <h3>Localization of {{ hall.name }} <small>(active hall)</small></h3>
+  <form method="post" action="{{ url_for('admin_halls') }}" class="grid-form">
+    {{ csrf_field() }}<input type="hidden" name="action" value="params"><input type="hidden" name="id" value="{{ hall.id }}">
+    <label>Method<select name="method">{% for m in ['wls', 'fingerprint'] %}<option value="{{ m }}" {% if hall.method == m %}selected{% endif %}>{{ m }}</option>{% endfor %}</select><small>wls = distances from the path loss model. fingerprint = needs a survey (see below).</small></label>
+    <label>Zone rows<input name="zone_rows" type="number" min="0" max="50" value="{{ hall.zone_rows }}"><small>0 = automatic (cells of about 3 m). Now: {{ room.zone_rows }} rows × {{ room.zone_cols }} columns.</small></label>
+    <label>Zone columns<input name="zone_cols" type="number" min="0" max="50" value="{{ hall.zone_cols }}"><small>Match the seat columns if you like.</small></label>
+    <label>Outlier ratio<input name="outlier_ratio" type="number" step="0.1" min="1.5" max="10" value="{{ hall.outlier_ratio }}"><small>A node is dropped when its residual is this many times the median (and above 1.5 m).</small></label>
+    <label>Position Kalman q (m/s²)<input name="pos_q" type="number" step="0.01" min="0.01" max="5" value="{{ hall.pos_q }}"><small>Higher follows a moving device faster.</small></label>
+    <label>Position Kalman r (m)<input name="pos_r" type="number" step="0.1" min="0.1" max="10" value="{{ hall.pos_r }}"><small>Higher smooths more.</small></label>
+    <label>Zone margin (m)<input name="zone_margin_m" type="number" step="0.1" min="0" max="3" value="{{ hall.zone_margin_m }}"><small>Switch zone at once when this far inside the new cell...</small></label>
+    <label>Zone confirmations<input name="zone_confirm" type="number" min="1" max="20" value="{{ hall.zone_confirm }}"><small>...or after this many updates in it.</small></label>
+    <label>kNN k<input name="knn_k" type="number" min="1" max="10" value="{{ hall.knn_k }}"><small>Fingerprint neighbours.</small></label>
+    <div><button class="primary">Save localization settings</button></div>
+  </form>
+  <div class="row">
+    <form method="post" action="{{ url_for('admin_halls') }}">{{ csrf_field() }}<input type="hidden" name="action" value="autocal"><input type="hidden" name="id" value="{{ hall.id }}"><button>Auto-calibrate n</button></form>
+    <a href="{{ url_for('admin_survey') }}">Fingerprint survey and method comparison</a>
+  </div>
+  <p class="hint">Auto-calibrate n fits the path loss exponent from the beacons the nodes hear from each other (needs 3 or more placed nodes, running for a minute or two). It never changes RSSI at 1 m: measure that with a real phone and type it above.</p>
+  <p class="hint">A hall can only be deleted when it is not active and has no exam sessions. The RSSI and n of a new hall start from the active hall's values; calibrate it after you activate it. The calibration section below always saves to the active hall.</p>
+</section>
+
 <section class="card" id="nodes">
-  <h2>Nodes</h2>
-  <p class="hint">Positions are in metres from the front-left corner of the hall (x to the right, y towards the back). Room size: {{ room.width }} × {{ room.height }} m (set in config.toml). New ESP32s appear here automatically, disabled, until you place them.</p>
+  <h2>Nodes in {{ hall.name }}</h2>
+  <p class="hint">Positions are in metres from the front-left corner of the hall (x to the right, y towards the back). Active hall size: {{ hall.width }} × {{ hall.height }} m. Positions are saved for the active hall only; the same board can stand elsewhere in another hall. New ESP32s appear here automatically, disabled, until you place them.</p>
   <table>
     <tr><th>ID</th><th>Label</th><th>x (m)</th><th>y (m)</th><th>Enabled</th><th>Status</th><th></th></tr>
     {% for n in nodes %}
@@ -52,7 +114,7 @@
       <td><input form="{{ f }}" type="checkbox" name="enabled" {% if n.enabled %}checked{% endif %}></td>
       <td>{{ 'online' if n.online else 'offline' }}{% if n.ip %} · {{ n.ip }}{% endif %}{% if n.firmware %} · fw {{ n.firmware }}{% endif %}</td>
       <td><button form="{{ f }}" name="action" value="save">Save</button>
-        <button form="{{ f }}" name="action" value="delete" class="link danger-text" onclick="return confirm('Delete node {{ n.id }}?')">Delete</button></td>
+        <button form="{{ f }}" name="action" value="delete" class="link danger-text" data-confirm="Delete node {{ n.id }} from all halls?" onclick="return confirm(this.dataset.confirm)">Delete</button></td>
     </tr>
     {% endfor %}
     <tr>
@@ -78,8 +140,6 @@
     <label>Persistence (cycles)<input name="persistence_cycles" type="number" min="1" value="{{ settings.persistence_cycles }}"><small>Seen in at least this many scan cycles...</small></label>
     <label>Persistence window (s)<input name="persistence_window_s" type="number" min="5" value="{{ settings.persistence_window_s }}"><small>...within this window. Filters out people walking past.</small></label>
     <label>Stale after (s)<input name="stale_s" type="number" min="3" value="{{ settings.stale_s }}"><small>Readings older than this are ignored.</small></label>
-    <label>RSSI at 1 m (dBm)<input name="rssi_at_1m" type="number" step="0.1" value="{{ settings.rssi_at_1m }}"><small>Path loss model RSSI₀ (set by calibration).</small></label>
-    <label>Path loss exponent n<input name="path_loss_n" type="number" step="0.01" value="{{ settings.path_loss_n }}"><small>2 in free space, 2.5 to 4 indoors.</small></label>
     <label>Kalman Q (process noise)<input name="kalman_q" type="number" step="0.01" value="{{ settings.kalman_q }}"><small>Higher reacts faster to movement.</small></label>
     <label>Kalman R (measurement noise)<input name="kalman_r" type="number" step="0.1" value="{{ settings.kalman_r }}"><small>Higher smooths more.</small></label>
     <label>Data retention (days)<input name="retention_days" type="number" min="1" value="{{ settings.retention_days }}"></label>
@@ -89,7 +149,8 @@
 </section>
 
 <section class="card" id="calibration">
-  <h2>Path loss calibration</h2>
+  <h2>Path loss calibration: {{ hall.name }}</h2>
+  <p class="hint">Active hall model: RSSI at 1 m = {{ hall.rssi_at_1m }} dBm, n = {{ hall.path_loss_n }} (2 in free space, 2.5 to 4 indoors). Points and the fitted model are saved to this hall only; edit the values by hand under Halls.</p>
   <ol class="hint">
     <li>Pick one node and a test phone/earbud. Find its MAC on the dashboard.</li>
     <li>Hold the device at a measured distance (start at 1 m) for 10–20 seconds, then click <b>Record point</b>.</li>
@@ -152,6 +213,11 @@
 {% endblock %}
 {% block scripts %}
 <script>
+  function confirmSwitch(f) {
+    if (!confirm(f.dataset.confirm)) return false;
+    f.end_session.value = '1';
+    return true;
+  }
   document.querySelectorAll('.ts').forEach(td => { if (td.dataset.ts) td.textContent = new Date(td.dataset.ts * 1000).toLocaleString(); });
 </script>
 {% endblock %}

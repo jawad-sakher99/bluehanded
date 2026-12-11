@@ -9,10 +9,11 @@
 2. Power on the router, then the Raspberry Pi. Wait 1 minute.
 3. Power on and mount the nodes at their marked positions.
 4. Log in at `http://<pi-ip>:5000` as admin.
-5. **Admin → Exam sessions → Start new session**, name it (course, hall, date). This separates the logs of each exam.
-6. Dashboard → **Nodes** panel: every node **online**, "x s ago" under 10 s.
-7. Admin → **Whitelist**: add the invigilators' devices if they must keep Bluetooth on. Easiest: ask invigilators to turn Bluetooth off.
-8. Walk-test: put your own earbuds (out of the case) on a desk in the middle. Within ~15 s an alert must appear on the dashboard. Mark it **False alarm** with note "pre-exam test".
+5. **Admin → Halls**: check that the hall you are in is marked **active**; if not, click **Activate** on it (confirm that the running session ends). The nodes must already be placed and calibrated for that hall (Step 5).
+6. **Admin → Exam sessions → Start new session**, name it (course, date). This separates the logs of each exam. The session records the active hall, and the session list, CSV and JSON show it.
+7. Dashboard → **Nodes** panel: every node **online**, "x s ago" under 10 s.
+8. Admin → **Whitelist**: add the invigilators' devices if they must keep Bluetooth on. Easiest: ask invigilators to turn Bluetooth off.
+9. Walk-test: put your own earbuds (out of the case) on a desk in the middle. Within ~15 s an alert must appear on the dashboard. Mark it **False alarm** with note "pre-exam test".
 
 ## During the exam (proctor)
 
@@ -41,5 +42,5 @@
 | View device details | ✓ | ✓ |
 | Confirm / dismiss alerts | ✓ | ✓ |
 | Start sessions, export, clear data | | ✓ |
-| Configure nodes, thresholds, calibration, whitelist | | ✓ |
+| Configure halls, nodes, thresholds, calibration, whitelist | | ✓ |
 | Manage users | | ✓ |
