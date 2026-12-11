@@ -58,7 +58,8 @@ def test_fresh_database_gets_one_active_hall_from_config(engine, cfg):
     halls = engine.hall_list()
     assert len(halls) == 1 and halls[0]["active"] == 1
     assert (halls[0]["name"], halls[0]["width"], halls[0]["height"]) == ("Exam Hall", 12.0, 8.0)
-    assert engine.room == {"name": "Exam Hall", "width": 12.0, "height": 8.0}
+    assert engine.room["name"] == "Exam Hall" and (engine.room["width"], engine.room["height"]) == (12.0, 8.0)
+    assert (engine.room["zone_rows"], engine.room["zone_cols"]) == (3, 4)  # automatic cells of about 3 m
     assert engine.session["hall_id"] == halls[0]["id"]
     assert set(engine.nodes) == {"node-1", "node-2", "node-3", "node-4"}
 
@@ -108,7 +109,8 @@ def test_delete_removes_nodes_and_calibration_of_that_hall(engine):
 def test_switch_reloads_nodes_model_and_size_without_restart(engine):
     b = hall_b(engine)
     engine.set_active_hall(b["id"])
-    assert engine.room == {"name": "Hall B", "width": 20.0, "height": 6.0}
+    assert (engine.room["name"], engine.room["width"], engine.room["height"]) == ("Hall B", 20.0, 6.0)
+    assert (engine.room["zone_rows"], engine.room["zone_cols"]) == (2, 7)
     assert engine.settings["rssi_at_1m"] == -50 and engine.settings["path_loss_n"] == 2.0
     # Boards are known but not placed in the new hall yet.
     assert all(not n["enabled"] and n["x"] == 0 for n in engine.nodes.values())
