@@ -17,7 +17,7 @@
       {% if user.role == 'admin' %}<a href="{{ url_for('admin') }}">Admin</a>{% endif %}
     </nav>
     <div class="who">
-      <span class="session-name" title="Active exam session">{{ active_session.name }}</span>
+      <span class="session-name" title="Active hall and exam session"><span id="top-hall">{{ room.name }}</span> · <span id="top-session">{{ active_session.name }}</span></span>
       <span>{{ user.username }} ({{ user.role }})</span>
       <form method="post" action="{{ url_for('logout') }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="link">Log out</button></form>
     </div>

@@ -12,7 +12,12 @@
   socket.on('disconnect', () => { $('conn').textContent = 'offline'; $('conn').className = 'pill off'; });
   socket.on('snapshot', s => {
     state.room = s.room; state.nodes = s.nodes; state.devices = s.devices; state.alerts = s.alerts;
-    renderAll();
+    state.heat = null;  // the old grid may be for another hall size
+    $('hall-name').textContent = s.room.name;
+    $('hall-size').textContent = `${s.room.width} m × ${s.room.height} m`;
+    $('top-hall').textContent = s.room.name;
+    $('top-session').textContent = s.session.name;
+    renderAll(); loadHeat();
   });
   socket.on('devices', d => { state.devices = d; renderDevices(); drawMap(); refreshDetail(); });
   socket.on('nodes', n => { state.nodes = n; renderNodes(); drawMap(); });
