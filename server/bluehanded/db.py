@@ -12,6 +12,20 @@ import sqlite3
 import threading
 import time
 
+# Per-hall localization parameters (design: docs/localization-design.md section 11):
+# name -> (SQL type, default, min, max). Text parameters list their allowed values instead of a range.
+HALL_PARAMS = {
+    "method": ("TEXT", "wls", ("wls", "fingerprint"), None),
+    "outlier_ratio": ("REAL", 3.0, 1.5, 10.0),
+    "pos_q": ("REAL", 0.3, 0.01, 5.0),
+    "pos_r": ("REAL", 1.0, 0.1, 10.0),
+    "zone_rows": ("INTEGER", 0, 0, 50),  # 0 = automatic cells of about 3 m
+    "zone_cols": ("INTEGER", 0, 0, 50),
+    "zone_margin_m": ("REAL", 0.5, 0.0, 3.0),
+    "zone_confirm": ("INTEGER", 3, 1, 20),
+    "knn_k": ("INTEGER", 3, 1, 10),
+}
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY,
@@ -110,6 +124,14 @@ CREATE TABLE IF NOT EXISTS calibration_points (
     samples INTEGER NOT NULL,
     hall_id INTEGER
 );
+CREATE TABLE IF NOT EXISTS fingerprints (
+    id INTEGER PRIMARY KEY,
+    hall_id INTEGER NOT NULL REFERENCES halls(id) ON DELETE CASCADE,
+    x REAL NOT NULL,
+    y REAL NOT NULL,
+    vector TEXT NOT NULL,  -- JSON {node_id: rssi_dbm}
+    created_at REAL NOT NULL
+);
 -- Halls: exactly one is active. Node boards live in `nodes`; where they stand in each hall is hall_nodes.
 CREATE TABLE IF NOT EXISTS halls (
     id INTEGER PRIMARY KEY,
@@ -136,7 +158,14 @@ CREATE TABLE IF NOT EXISTS hall_nodes (
 ADDED_COLUMNS = [
     ("sessions", "hall_id", "INTEGER"),
     ("calibration_points", "hall_id", "INTEGER"),
+    ("alerts", "zone", "TEXT"),
+    ("devices", "zone", "TEXT"),
+    *[("halls", name, f"{ctype} NOT NULL DEFAULT {default!r}")
+      for name, (ctype, default, _lo, _hi) in HALL_PARAMS.items()],
 ]
+
+
+HALL_COLUMNS = {"name", "width", "height", "rssi_at_1m", "path_loss_n", *HALL_PARAMS}
 
 
 def _num(value, label: str, lo: float, hi: float) -> float:
@@ -149,15 +178,32 @@ def _num(value, label: str, lo: float, hi: float) -> float:
     return v
 
 
-def clean_hall(name, width, height, rssi_at_1m, path_loss_n) -> dict:
-    """Validate hall fields from a form; raises ValueError with a message for the admin."""
+def clean_hall(name, width, height, rssi_at_1m, path_loss_n, **params) -> dict:
+    """Validate hall fields from a form; raises ValueError with a message for the admin.
+
+    `params` are optional HALL_PARAMS values; empty ones are skipped (the stored value is kept).
+    """
     name = " ".join(str(name or "").split())
     if not 1 <= len(name) <= 64:
         raise ValueError("Hall name must be 1 to 64 characters")
-    return {"name": name,
-            "width": _num(width, "Width (m)", 1, 200), "height": _num(height, "Height (m)", 1, 200),
-            "rssi_at_1m": _num(rssi_at_1m, "RSSI at 1 m (dBm)", -100, -10),
-            "path_loss_n": _num(path_loss_n, "Path loss exponent n", 1, 6)}
+    out = {"name": name,
+           "width": _num(width, "Width (m)", 1, 200), "height": _num(height, "Height (m)", 1, 200),
+           "rssi_at_1m": _num(rssi_at_1m, "RSSI at 1 m (dBm)", -100, -10),
+           "path_loss_n": _num(path_loss_n, "Path loss exponent n", 1, 6)}
+    for key, value in params.items():
+        if key not in HALL_PARAMS:
+            raise ValueError(f"Unknown hall setting '{key}'")
+        if value is None or value == "":
+            continue
+        ctype, _default, lo, hi = HALL_PARAMS[key]
+        if ctype == "TEXT":
+            if value not in lo:
+                raise ValueError(f"{key} must be one of: {', '.join(lo)}")
+            out[key] = value
+        else:
+            v = _num(value, key, lo, hi)
+            out[key] = int(v) if ctype == "INTEGER" else v
+    return out
 
 
 class Database:
@@ -289,16 +335,15 @@ class Database:
         """Insert (hall_id None) or update a hall with validated `fields`; name must be unique."""
         try:
             with self.write_lock:
+                cols = [c for c in fields if c in HALL_COLUMNS]  # names come from clean_hall; checked anyway
                 if hall_id is None:
                     cur = self.conn.execute(
-                        "INSERT INTO halls(name, width, height, rssi_at_1m, path_loss_n, created_at) "
-                        "VALUES (:name, :width, :height, :rssi_at_1m, :path_loss_n, :now)",
-                        {**fields, "now": time.time()})
+                        f"INSERT INTO halls({', '.join(cols)}, created_at) "
+                        f"VALUES ({', '.join(':' + c for c in cols)}, :now)", {**fields, "now": time.time()})
                     hall_id = cur.lastrowid
                 else:
                     self.conn.execute(
-                        "UPDATE halls SET name=:name, width=:width, height=:height, "
-                        "rssi_at_1m=:rssi_at_1m, path_loss_n=:path_loss_n WHERE id=:id",
+                        f"UPDATE halls SET {', '.join(f'{c}=:{c}' for c in cols)} WHERE id=:id",
                         {**fields, "id": hall_id})
                 self.conn.commit()
         except sqlite3.IntegrityError:
@@ -318,6 +363,10 @@ class Database:
             self.conn.execute("DELETE FROM calibration_points WHERE hall_id = ?", (hall_id,))
             self.conn.execute("DELETE FROM halls WHERE id = ?", (hall_id,))  # hall_nodes cascade
             self.conn.commit()
+
+    def fingerprints(self, hall_id: int) -> list[dict]:
+        return [{**r, "vector": json.loads(r["vector"])} for r in self.query(
+            "SELECT * FROM fingerprints WHERE hall_id = ? ORDER BY id", (hall_id,))]
 
     def nodes_in_hall(self, hall_id: int, node_id: str | None = None) -> list[dict]:
         """Every known board with its position in this hall (unplaced boards: 0, 0, disabled)."""
