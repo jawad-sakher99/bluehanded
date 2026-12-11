@@ -374,3 +374,88 @@ def test_export_shows_hall_and_is_formula_safe(app):
     js = c.get(f"/admin/export/{sid}.json").get_json()
     assert js["session"]["hall"] == b["name"] and js["session"]["hall_id"] == b["id"]
     assert b"Hall" in c.get("/admin").data
+
+
+# ---------------------------------------------------------------- localization routes
+def test_localization_settings_form(app):
+    c, tok = login(app)
+    r = post(c, tok, "/admin/halls", action="params", id=app.engine.hall["id"], method="wls", zone_rows="4",
+             zone_cols="5", outlier_ratio="2.5", pos_q="0.4", pos_r="1.5", zone_margin_m="0.6", zone_confirm="4",
+             knn_k="5")
+    assert b"Localization settings" in r.data
+    h = app.engine.hall
+    assert (h["zone_rows"], h["zone_cols"], h["outlier_ratio"], h["zone_confirm"], h["knn_k"]) == (4, 5, 2.5, 4, 5)
+    assert c.get("/api/state").get_json()["room"]["zone_cols"] == 5
+    r = post(c, tok, "/admin/halls", action="params", id=h["id"], zone_rows="500")
+    assert b"zone_rows must be a number" in r.data and app.engine.hall["zone_rows"] == 4
+    r = post(c, tok, "/admin/halls", action="params", id=h["id"], method="magic")
+    assert b"must be one of" in r.data
+
+
+def test_localization_routes_are_admin_only_and_need_csrf(app):
+    pc, ptok = login(app, "proc", "procpass123")
+    for url, data in [("/admin/halls", {"action": "autocal", "id": 1}), ("/admin/survey", {"action": "clear"})]:
+        assert pc.post(url, data={"csrf": ptok, **data}).status_code == 403
+    assert pc.get("/admin/survey").status_code == 403
+    ac, atok = login(app)
+    assert ac.post("/admin/survey", data={"action": "clear"}).status_code == 400
+    assert ac.post("/admin/halls", data={"action": "autocal", "id": 1}).status_code == 400
+
+
+def test_auto_calibrate_button_reports_numbers_or_why_not(app):
+    c, tok = login(app)
+    r = post(c, tok, "/admin/halls", action="autocal", id=app.engine.hall["id"])
+    assert b"3 or more node pairs" in r.data and app.engine.hall["path_loss_n"] == 2.5
+    eng = app.engine
+    eng.update_settings({"node_min_rssi": -100})
+    for node in eng.node_list():
+        eng.handle_status(node["id"], {"ble_mac": f"10:00:00:00:00:0{node['id'][-1]}"})
+    model = PathLossModel(-60, 3.0)
+    for i in range(20):
+        for rx in eng.node_list():
+            beacons = [{"id": tx["id"], "mac": f"10:00:00:00:00:0{tx['id'][-1]}", "n": 3,
+                        "rssi": round(model.rssi(((rx["x"] - tx["x"]) ** 2 + (rx["y"] - tx["y"]) ** 2) ** 0.5))}
+                       for tx in eng.node_list() if tx["id"] != rx["id"]]
+            eng.handle_scan(rx["id"], {"seq": i, "devices": [], "beacons": beacons}, ts=1000.0 + i)
+    import time
+    eng.beacons = {k: type(v)((time.time(), r, n) for _, r, n in v) for k, v in eng.beacons.items()}
+    r = post(c, tok, "/admin/halls", action="autocal", id=eng.hall["id"])
+    assert b"Auto-calibrated n = " in r.data and eng.hall["path_loss_n"] == pytest.approx(3.0, abs=0.2)
+
+
+def test_survey_page_record_evaluate_delete(app):
+    import math
+    import time
+    c, tok = login(app)
+    eng = app.engine
+    assert b"Record at least 4 points" in c.get("/admin/survey").data
+    model = PathLossModel(-60, 2.5)
+    for i, (x, y) in enumerate([(2, 2), (6, 2), (10, 2), (2, 6), (6, 6), (10, 6)]):
+        eng.db.execute("DELETE FROM readings")
+        for node in eng.node_list():
+            d = math.hypot(x - node["x"], y - node["y"])
+            eng.handle_scan(node["id"], {"seq": i, "devices": [{"mac": "aa:bb:cc:00:00:01", "rssi": round(model.rssi(d))}]},
+                            ts=time.time())
+        r = post(c, tok, "/admin/survey", action="record", mac="aa:bb:cc:00:00:01", x=str(x), y=str(y))
+    assert b"6 points" in r.data
+    page = c.get("/admin/survey").get_data(as_text=True)
+    assert "WLS (path loss model)" in page and "Fingerprint (kNN" in page and "Mean error" in page
+    r = post(c, tok, "/admin/survey", action="record", mac="aa:bb:cc:00:00:01", x="99", y="1")
+    assert b"inside the hall" in r.data
+    r = post(c, tok, "/admin/survey", action="delete", id=eng.fingerprints[0]["id"])
+    assert len(eng.fingerprints) == 5
+    post(c, tok, "/admin/survey", action="clear")
+    assert eng.fingerprints == []
+
+
+def test_export_has_zone_columns(app):
+    c, tok = login(app)
+    eng = app.engine
+    eng.db.execute("INSERT INTO alerts(session_id,mac,created_at,reason,severity,zone) VALUES (?,?,?,?,?,?)",
+                   (eng.session["id"], "aa:bb:cc:dd:ee:09", 1.0, "t", "high", "Row 2, Col 3"))
+    rows = list(csv.reader(io.StringIO(c.get(f"/admin/export/{eng.session['id']}.csv").get_data(as_text=True))))
+    header = next(r for r in rows if r and r[0] == "alert_id")
+    assert "zone" in header
+    alert = next(r for r in rows if len(r) > 2 and r[2] == "aa:bb:cc:dd:ee:09")
+    assert alert[header.index("zone")] == "Row 2, Col 3"
+    assert c.get(f"/admin/export/{eng.session['id']}.json").get_json()["alerts"][0]["zone"] == "Row 2, Col 3"
