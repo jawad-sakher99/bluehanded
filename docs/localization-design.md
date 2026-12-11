@@ -138,7 +138,9 @@ saved only if `1 <= n <= 6` and `R^2 >= 0.5`; otherwise the hall keeps its value
 shown in Admin > Halls. A manual override of `n` and `P0` is always possible.
 
 **Advertising vs scanning:** the beacon is non-connectable, 4 to 8 ms of airtime per second at most, and the scan window stays 90 of 100 ms.
-Beacons are filtered out of the device list on the node.
+Anyone can advertise the beacon payload, so a node never hides it: the beacon is also reported as a normal device. The server trusts a
+beacon (for the fit of n) and removes it from the device list only when it comes from the node's **own BLE address**, which the node
+sends in its heartbeat (`ble_mac`). A forged beacon is therefore just another device, and cannot hide a cheater or bend the fit.
 
 ## 9. MAC randomization
 
@@ -146,7 +148,9 @@ Phones and earbuds change their random MAC every few minutes. The server keeps o
 random address is joined to an older track when all hold: the old MAC was last heard `1 s` to `stitch_window_s` (15 s) ago and
 stopped about when the new one started; both are in the **same zone**; and the advertised features match (same name, or
 same manufacturer id and type, or same appearance, with no conflict and at least one match). The new MAC then inherits the track:
-first-seen time, persistence history, "already alerted" and whitelist status. Alerts are therefore based on location + persistence,
+first-seen time, persistence history and "already alerted" (one alert per track). **The whitelist is never inherited**:
+it applies to the real MAC only, because name and manufacturer data are trivially copied by an attacker; a whitelisted device that
+rotates its MAC must be whitelisted again. Alerts are therefore based on location + persistence,
 and a MAC change does not reset the persistence clock or raise a second alert.
 
 **Limits:** devices that advertise nothing identifying (no name, no manufacturer data, no appearance) cannot be stitched; two

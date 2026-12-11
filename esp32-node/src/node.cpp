@@ -9,7 +9,9 @@
 //
 // Node beacon: every node also advertises a short non-connectable BLE beacon (manufacturer data
 //   0xFFFF, "BH", node id) about every 1.5 s. Nodes report the beacons they hear in "beacons";
-//   the server fits the path loss exponent n from these node-to-node distances.
+//   the server fits the path loss exponent n from these node-to-node distances. A beacon only counts
+//   if it came from the node's own BLE address (sent in its heartbeat as "ble_mac"); anything else
+//   claiming to be a beacon is treated as an ordinary device.
 //
 // The node also:
 //   - publishes a retained heartbeat to blue-handed/status/<NODE_ID> every 10 s,
@@ -93,7 +95,11 @@ struct Seen {
 };
 
 static std::map<std::string, Seen> seen;
-static std::map<std::string, std::vector<int8_t>> beaconSeen;  // node id -> RSSI samples of its beacon
+struct Beacon {
+  std::string mac;  // BLE address it was heard from: the server only trusts it if this is the node's own
+  std::vector<int8_t> samples;
+};
+static std::map<std::string, Beacon> beaconSeen;  // node id -> beacon
 static SemaphoreHandle_t seenLock;
 static uint32_t seq = 0;
 static uint32_t lastHeartbeat = 0;
@@ -110,7 +116,8 @@ class ScanCallbacks : public BLEAdvertisedDeviceCallbacks {
     int rssi = dev.getRSSI();
     if (rssi < minRssi) return;  // "Ignore device (outside exam zone)"
 
-    // Another node's beacon: remember its RSSI, do not list it as a device.
+    // Another node's beacon: remember its RSSI. Anyone can advertise this payload, so it is ALSO reported
+    // as a normal device below; the server drops it from the device list only if the address is a node's own.
     if (dev.haveManufacturerData()) {
       std::string md = dev.getManufacturerData();
       if (md.size() > 4 && (uint8_t)md[0] == (BEACON_COMPANY & 0xFF) && (uint8_t)md[1] == (BEACON_COMPANY >> 8) &&
@@ -118,11 +125,11 @@ class ScanCallbacks : public BLEAdvertisedDeviceCallbacks {
         std::string id = md.substr(4);
         xSemaphoreTake(seenLock, portMAX_DELAY);
         if (beaconSeen.size() < MAX_BEACONS || beaconSeen.count(id)) {
-          auto& v = beaconSeen[id];
-          if (v.size() < MAX_SAMPLES) v.push_back((int8_t)rssi);
+          auto& b = beaconSeen[id];
+          b.mac = dev.getAddress().toString().c_str();
+          if (b.samples.size() < MAX_SAMPLES) b.samples.push_back((int8_t)rssi);
         }
         xSemaphoreGive(seenLock);
-        return;
       }
     }
 
@@ -214,9 +221,10 @@ void publishStatus(bool online) {
   doc["wifi_rssi"] = WiFi.RSSI();
   doc["uptime"] = millis() / 1000;
   doc["fw"] = FW_VERSION;
+  doc["ble_mac"] = BLEDevice::getAddress().toString().c_str();  // lets the server recognise this node's beacon
   doc["min_rssi"] = minRssi;
   doc["free_heap"] = ESP.getFreeHeap();
-  char buf[256];
+  char buf[320];
   size_t n = serializeJson(doc, buf);
   mqtt.publish(topicStatus.c_str(), (const uint8_t*)buf, n, true);
 }
@@ -276,7 +284,7 @@ void publishBatch(std::vector<std::pair<std::string, Seen>>& items, size_t from,
 }
 
 // Beacons heard in this window, as one extra scan message (median RSSI per node).
-void publishBeacons(const std::map<std::string, std::vector<int8_t>>& heard) {
+void publishBeacons(const std::map<std::string, Beacon>& heard) {
   if (heard.empty()) return;
   JsonDocument doc;
   doc["node"] = NODE_ID;
@@ -286,8 +294,9 @@ void publishBeacons(const std::map<std::string, std::vector<int8_t>>& heard) {
   for (const auto& kv : heard) {
     JsonObject o = arr.add<JsonObject>();
     o["id"] = kv.first;
-    o["rssi"] = median(kv.second);
-    o["n"] = (int)kv.second.size();
+    o["mac"] = kv.second.mac;
+    o["rssi"] = median(kv.second.samples);
+    o["n"] = (int)kv.second.samples.size();
   }
   char buf[512];
   size_t n = serializeJson(doc, buf, sizeof(buf));
@@ -321,7 +330,7 @@ void scanAndPublish() {
   scanner->clearResults();
 
   std::vector<std::pair<std::string, Seen>> items;
-  std::map<std::string, std::vector<int8_t>> beaconsHeard;
+  std::map<std::string, Beacon> beaconsHeard;
   xSemaphoreTake(seenLock, portMAX_DELAY);
   items.assign(seen.begin(), seen.end());
   beaconsHeard = beaconSeen;

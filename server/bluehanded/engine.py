@@ -110,6 +110,7 @@ class Engine:
         self.session: dict = {}
         self.hall: dict = {}
         self.fingerprints: list[dict] = []
+        self.node_macs: dict[str, str] = {}  # node id -> its own BLE address, from its heartbeat
         self.beacons: dict[tuple[str, str], deque] = {}  # (listener, beacon) -> [(ts, rssi, n)]
         self.on_settings_changed: Callable[[dict], None] | None = None
         self._stop = threading.Event()
@@ -264,6 +265,8 @@ class Engine:
         online = payload.get("status", "online") != "offline"
         with self.lock:
             self._ensure_node(node_id)
+            if isinstance(payload.get("ble_mac"), str):
+                self.node_macs[node_id] = norm_mac(payload["ble_mac"])
             self.db.execute(
                 "UPDATE nodes SET online=?, last_seen=?, ip=COALESCE(?, ip), wifi_rssi=COALESCE(?, wifi_rssi), "
                 "uptime_s=COALESCE(?, uptime_s), firmware=COALESCE(?, firmware) WHERE id=?",
@@ -297,6 +300,8 @@ class Engine:
                     raw = int(item["rssi"])
                 except (KeyError, ValueError, TypeError):
                     continue
+                if mac in self.node_macs.values():
+                    continue  # one of our own nodes (its beacon), not a student's device
                 dev = self.devices.get(mac)
                 if dev is None:
                     dev = DeviceState(mac=mac, first_seen=now, last_seen=now, track=mac)
@@ -328,6 +333,9 @@ class Engine:
                 rows.append((sid, now, node_id, mac, raw, link.filtered, link.distance))
             for b in payload.get("beacons", []):
                 try:
+                    # Trust a beacon only if it came from that node's own address: anyone can send the payload.
+                    if self.node_macs.get(str(b["id"])) != norm_mac(str(b["mac"])):
+                        continue
                     self.beacons.setdefault((node_id, str(b["id"])), deque(maxlen=BEACON_KEEP)).append(
                         (now, float(b["rssi"]), max(1, int(b.get("n", 1)))))
                 except (KeyError, ValueError, TypeError):
@@ -411,7 +419,7 @@ class Engine:
                     reasons.append(f"seen in {dev.persistence} scan cycles")
                 if dev.is_audio:
                     reasons.append(f"audio device ({dev.audio_reason})")
-                whitelisted = mac in self.whitelist or dev.track in self.whitelist
+                whitelisted = mac in self.whitelist  # the real MAC only: a rotated MAC is not trusted
                 dev.suspicious = (near and persistent and not whitelisted
                                   and (dev.is_audio or not s["audio_only"]))
                 dev.reasons = reasons
@@ -706,8 +714,8 @@ class Engine:
                     "first_seen": dev.first_seen, "last_seen": dev.last_seen,
                     "active": now - dev.last_seen <= self.settings["stale_s"],
                     "position": dev.position, "suspicious": dev.suspicious,
-                    "whitelisted": dev.mac in self.whitelist or dev.track in self.whitelist,
-                    "whitelist_label": self.whitelist.get(dev.mac) or self.whitelist.get(dev.track),
+                    "whitelisted": dev.mac in self.whitelist,
+                    "whitelist_label": self.whitelist.get(dev.mac),
                     "zone": dev.zone, "track": dev.track,
                     "persistence": dev.persistence, "reasons": dev.reasons, "links": links,
                 })

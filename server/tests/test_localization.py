@@ -354,12 +354,17 @@ def test_simulator_batches_have_median_count_and_beacons():
 
 def run_beacons(engine, true_n, rounds=30, seed=2, bias=2.0):
     engine.update_settings({"node_min_rssi": -100})
+    for node in engine.node_list():  # the nodes' own BLE addresses, as sent in their heartbeats
+        engine.handle_status(node["id"], {"ble_mac": f"10:00:00:00:00:{node['id'][-1].zfill(2)}"})
     sim = Simulator(engine.node_list(), [], 12, 8, model=PathLossModel(-60, true_n), noise_db=3, seed=seed,
                     bias_db=bias, beacon_offset_db=0.0, min_rssi=-100)
     for i in range(rounds):
         sim.seq += 1
         for node in engine.node_list():
-            engine.handle_scan(node["id"], sim.batch(node, 100), ts=1000.0 + 3 * i)
+            batch = sim.batch(node, 100)
+            for b in batch["beacons"]:
+                b["mac"] = f"10:00:00:00:00:{b['id'][-1].zfill(2)}"
+            engine.handle_scan(node["id"], batch, ts=1000.0 + 3 * i)
     return 1000.0 + 3 * rounds
 
 
@@ -452,3 +457,31 @@ def test_localization_columns_are_added_to_a_halls_database_twice_safely(tmp_pat
     db = Database(path)
     assert db.one("SELECT zone FROM alerts")["zone"] is None  # existing alert kept
     assert db.fingerprints(h["id"]) == []
+
+
+# ---------------------------------------------------------------- security: spoofed beacons, whitelist
+def test_forged_beacon_is_ignored_and_the_forger_stays_visible(engine):
+    engine.handle_status("node-2", {"ble_mac": "10:00:00:00:00:02"})
+    forged = {"id": "node-2", "mac": "de:ad:be:ef:00:01", "rssi": -50, "n": 3}
+    real = {"id": "node-2", "mac": "10:00:00:00:00:02", "rssi": -60, "n": 3}
+    engine.handle_scan("node-1", {"seq": 1, "devices": [{"mac": "de:ad:be:ef:00:01", "rssi": -50}],
+                                  "beacons": [forged, real]}, ts=1.0)
+    assert len(engine.beacons[("node-1", "node-2")]) == 1  # only the real one
+    assert "de:ad:be:ef:00:01" in engine.devices  # the forger is a normal device, so it can still alert
+    engine.handle_scan("node-1", {"seq": 2, "devices": [{"mac": "10:00:00:00:00:02", "rssi": -60}]}, ts=2.0)
+    assert "10:00:00:00:00:02" not in engine.devices  # a real node beacon is not a student's device
+
+
+def test_whitelist_is_not_inherited_by_a_rotated_mac(engine):
+    old, new = "d4:3a:2c:11:22:01", "d4:3a:2c:99:88:77"
+    engine.add_whitelist(old, "invigilator earbuds")
+    t = 1000.0
+    for i in range(4):
+        feed(engine, old, (4, 3), t, i + 1, name="Galaxy Buds2")
+        t += 3
+    for i in range(4, 14):
+        feed(engine, new, (4, 3), t, i + 1, name="Galaxy Buds2")
+        t += 3
+    assert engine.devices[new].track == old  # stitched...
+    d = [x for x in engine.device_list(t) if x["mac"] == new][0]
+    assert not d["whitelisted"] and d["suspicious"]  # ...but not trusted
