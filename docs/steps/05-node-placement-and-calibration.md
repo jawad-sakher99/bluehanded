@@ -50,6 +50,20 @@ Note: many earbuds only advertise when they are out of the case and **not** conn
 5. Repeat the whole series on a second node in a different part of the room if you have time. More points from different places give a better average.
 6. Click **Fit model**. The new RSSI at 1 m and n are saved to the active hall and used immediately (you can also type them by hand in **Admin → Halls**). A realistic n indoors is 2 to 4; the dashboard refuses values outside 1–6.
 
+### Automatic n from the node beacons
+
+Every node advertises a small beacon and reports the beacons it hears from the other nodes. With the nodes placed (5.2) and running for a
+minute or two, **Admin → Halls → Auto-calibrate n** fits the exponent from the real node-to-node distances and shows n, R² and the number
+of pairs. It is saved only if 1 ≤ n ≤ 6 and R² ≥ 0.5; otherwise the message says why and nothing changes. It never changes RSSI at 1 m
+(P0): keep measuring that by hand with a real phone, as above. Pairs near the receive floor are left out because they are biased.
+Check the result against the manual fit: if they differ a lot, trust the manual one.
+
+### Zones
+
+Admin → Halls → **Localization**: the grid of zones (rows × columns; 0 = automatic cells of about 3 m). Match it to the seat rows if you
+like. The dashboard map shows the grid and alerts name the zone ("Row 3, Col 2"). A device changes zone only when it is 0.5 m inside the
+new cell or after 3 consecutive updates there (both settings are editable).
+
 Offline alternative (for your report): record pairs by hand and run
 
 ```bash

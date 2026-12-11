@@ -27,6 +27,10 @@ Blue-Handed is an anti-cheat system for exam halls. ESP32 nodes passively scan B
 
 Blue-Handed can know several halls and works with one active hall at a time (the same ESP32 boards move between halls). Each hall has its own size, node positions and path loss calibration; the detection thresholds are shared. Create, edit, delete and activate halls in **Admin → Halls**: no config edit and no restart. Exam sessions record the hall they ran in. `config.toml` `[room]` only seeds the first hall, when an existing database is upgraded or a new one is created. See [Step 4](docs/steps/04-server-and-dashboard.md), [Step 5](docs/steps/05-node-placement-and-calibration.md) and [Step 7](docs/steps/07-running-an-exam.md).
 
+## Localization
+
+The server turns median RSSI per scan window into distances (per-hall path loss model), a weighted least-squares position (Levenberg-Marquardt, outlier nodes dropped, any node layout), a Kalman-smoothed track and a **zone** ("Row 3, Col 2") per device. Nodes also advertise a small beacon so the server can fit the path loss exponent n (Admin → Halls → Auto-calibrate n). A hall can use fingerprinting instead (survey page with a leave-one-out comparison). Devices that do not advertise cannot be detected. See [docs/localization-design.md](docs/localization-design.md) and [Step 6](docs/steps/06-localization-and-detection.md); `server/tools/bench_localization.py` compares the old and new pipeline on simulated data.
+
 ## Quick start (no hardware needed)
 
 ```bash

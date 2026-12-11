@@ -181,5 +181,25 @@ or earbuds that are connected and no longer advertise (some models stop advertis
 
 ## 12. Accuracy
 
-Measured with the simulator (log-normal shadowing, fades, per-link bias, median of the window), same data for both solvers.
-The numbers and the command to reproduce them are in the pull request and in Step 6.
+Same simulated data for the old pipeline (mean RSSI, old solver, exponential smoothing; `localization.py` before this branch) and
+the new one. 600 still devices per row, 10 scan windows of 7 samples, per-link shadowing 2 dB, noise 4 dB, 5 % deep fades;
+"blocked link" = one node's link is 12 dB weaker. Reproduce:
+
+```
+git show 4a35001:server/bluehanded/localization.py > old_localization.py
+python server/tools/bench_localization.py --baseline old_localization.py --trials 600
+```
+
+| Layout | Blocked link | Mean error old / new (m) | p90 old / new (m) | Zone accuracy old / new |
+|---|---|---|---|---|
+| 4 corners 12x8 | no | 1.11 / 1.23 | 1.93 / 2.15 | 59 % / 56 % |
+| 4 corners 12x8 | yes | 2.42 / 2.12 | 4.76 / 4.90 | 32 % / 42 % |
+| 5 nodes, irregular 12x8 | no | 0.83 / 0.86 | 1.51 / 1.55 | 70 % / 70 % |
+| 5 nodes, irregular 12x8 | yes | 1.62 / 1.19 | 3.20 / 2.47 | 47 % / 60 % |
+| 6 nodes 18x10 | no | 1.22 / 1.19 | 2.19 / 2.11 | 59 % / 61 % |
+| 6 nodes 18x10 | yes | 1.66 / 1.53 | 3.25 / 2.89 | 52 % / 54 % |
+
+**Reading:** with clean links the new pipeline is about as accurate as the old one (slightly worse with 4 corner nodes: the median uses
+Gaussian noise less efficiently than the mean, and only one node can be dropped before the fit becomes exact). The gain is **robustness**:
+when one link is blocked, error drops by up to 27 % (5 nodes) and zone accuracy rises by up to 13 points. More nodes help more than any
+algorithm: use 5 or more. These are simulator numbers; confirm them on the real hall (Step 8).
