@@ -49,7 +49,7 @@ def cmd_serve(args) -> None:
     sim = None
     if args.simulate:
         from .simulator import Simulator, default_scenario
-        room = cfg["room"]
+        room = engine.room
         sim = Simulator(engine.node_list(), default_scenario(room["width"], room["height"]),
                         room["width"], room["height"], scan_seconds=engine.settings["scan_seconds"])
         # Demo: the invigilator's watch is pre-registered, so it never alerts.

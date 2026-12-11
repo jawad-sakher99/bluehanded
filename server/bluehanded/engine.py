@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from typing import Callable
 
 from . import profiles
-from .db import Database
+from .db import Database, clean_hall
 from .localization import Anchor, locate
 from .rssi import Kalman1D, PathLossModel, proximity_band
 
@@ -35,6 +35,13 @@ POSITION_ALPHA = 0.3  # weight of a new position fix in the smoothed position
 NEAR_MAJORITY = 0.6
 FLOOR_MARGIN_DB = 3  # readings within this many dB of node_min_rssi are not used for positioning
 COVERAGE_SLACK = 1.25  # allowed overshoot of the nearest-node distance for "inside the hall"  # fraction of the last ticks in which the device must be near
+
+
+HALL_KEYS = ("rssi_at_1m", "path_loss_n")  # per-hall calibration, not global settings
+
+
+class SessionRunning(ValueError):
+    """The active exam session has data, so the hall cannot change under it."""
 
 
 def norm_mac(mac: str) -> str:
@@ -84,6 +91,7 @@ class Engine:
         self.alerted: set[str] = set()  # MACs that already have an alert this session
         self.settings: dict = {}
         self.session: dict = {}
+        self.hall: dict = {}
         self.on_settings_changed: Callable[[dict], None] | None = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -93,29 +101,103 @@ class Engine:
     # ------------------------------------------------------------------ setup
     def reload(self) -> None:
         with self.lock:
-            self.settings = self.db.get_settings(self.config["settings"])
-            for n in self.config.get("nodes", []):
-                self.db.execute(
-                    "INSERT OR IGNORE INTO nodes(id, label, x, y) VALUES (?, ?, ?, ?)",
-                    (n["id"], n.get("label", n["id"]), float(n["x"]), float(n["y"])),
-                )
-            self.nodes = {n["id"]: n for n in self.db.query("SELECT * FROM nodes")}
+            room = self.config["room"]
+            base = self.db.get_settings(self.config["settings"])
+            # Old databases: the config [room] and the calibrated model become the first hall.
+            hall = self.db.migrate_halls(
+                {"name": room["name"], "width": float(room["width"]), "height": float(room["height"]),
+                 "rssi_at_1m": base["rssi_at_1m"], "path_loss_n": base["path_loss_n"]},
+                self.config.get("nodes", []))
+            self.settings = base
+            self._apply_hall(hall)
             self.whitelist = {r["mac"]: r["label"] for r in self.db.query("SELECT * FROM whitelist")}
-            self.session = self.db.active_session() or self.db.start_session(
-                time.strftime("Exam %Y-%m-%d %H:%M"), self.config["room"]["name"])
+            self.session = self.db.active_session() or self._start_session(
+                time.strftime("Exam %Y-%m-%d %H:%M"))
             self.alerted = {r["mac"] for r in self.db.query(
                 "SELECT DISTINCT mac FROM alerts WHERE session_id = ?", (self.session["id"],))}
 
+    def _apply_hall(self, hall: dict) -> None:
+        """Make `hall` the one the engine works with: its size, node positions and path loss model."""
+        self.hall = hall
+        self.settings.update(rssi_at_1m=hall["rssi_at_1m"], path_loss_n=hall["path_loss_n"])
+        self.nodes = {n["id"]: n for n in self.db.nodes_in_hall(hall["id"])}
+
+    def _start_session(self, name: str) -> dict:
+        return self.db.start_session(name, self.hall["name"], self.hall["id"])
+
+    @property
+    def room(self) -> dict:
+        return {"name": self.hall["name"], "width": self.hall["width"], "height": self.hall["height"]}
+
     @property
     def model(self) -> PathLossModel:
-        return PathLossModel(self.settings["rssi_at_1m"], self.settings["path_loss_n"])
+        return PathLossModel(self.hall["rssi_at_1m"], self.hall["path_loss_n"])
+
+    # ------------------------------------------------------------------ halls
+    def hall_list(self) -> list[dict]:
+        return self.db.list_halls()
+
+    def create_hall(self, name, width, height, rssi_at_1m, path_loss_n) -> dict:
+        return self.db.save_hall(clean_hall(name, width, height, rssi_at_1m, path_loss_n))
+
+    def update_hall(self, hall_id: int, name, width, height, rssi_at_1m, path_loss_n) -> dict:
+        fields = clean_hall(name, width, height, rssi_at_1m, path_loss_n)
+        with self.lock:
+            if not self.db.get_hall(hall_id):
+                raise ValueError("Hall not found")
+            hall = self.db.save_hall(fields, hall_id)
+            is_active = hall_id == self.hall["id"]
+            if is_active:
+                self._apply_hall(hall)
+        if is_active:
+            self.emit("snapshot", self.snapshot())
+        return hall
+
+    def delete_hall(self, hall_id: int) -> None:
+        with self.lock:
+            self.db.delete_hall(hall_id)
+
+    def set_active_hall(self, hall_id: int, end_session: bool = False) -> dict:
+        """Switch the hall now: node positions and path loss model reload, no restart.
+
+        A session that already has data blocks the switch unless `end_session` is set; then it is
+        ended and a new session starts in the new hall. An empty session just moves to the new hall.
+        """
+        with self.lock:
+            hall = self.db.get_hall(hall_id)
+            if not hall:
+                raise ValueError("Hall not found")
+            if hall_id == self.hall["id"]:
+                return hall
+            sid = self.session["id"]
+            used = self.db.one("SELECT (SELECT COUNT(*) FROM readings WHERE session_id = ?) + "
+                               "(SELECT COUNT(*) FROM devices WHERE session_id = ?) AS n", (sid, sid))["n"]
+            if used and not end_session:
+                raise SessionRunning(
+                    f"Exam session '{self.session['name']}' is running. End it first to switch halls")
+            with self.db.write_lock:
+                self.db.conn.execute("UPDATE halls SET active = 0 WHERE active = 1")
+                self.db.conn.execute("UPDATE halls SET active = 1 WHERE id = ?", (hall_id,))
+                self.db.conn.commit()
+            self._apply_hall(self.db.get_hall(hall_id))
+            if used:
+                self.session = self._start_session(time.strftime("Exam %Y-%m-%d %H:%M"))
+            else:
+                self.db.execute("UPDATE sessions SET hall_id = ?, room = ? WHERE id = ?",
+                                (hall_id, hall["name"], sid))
+                self.session = self.db.one("SELECT * FROM sessions WHERE id = ?", (sid,))
+            self.devices.clear()
+            self.alerted.clear()
+            self._last_position_log.clear()
+        self.emit("snapshot", self.snapshot())
+        return self.hall
 
     def update_settings(self, values: dict) -> dict:
         with self.lock:
             clean = {}
             for k, v in values.items():
-                if k not in self.config["settings"]:
-                    continue
+                if k not in self.config["settings"] or k in HALL_KEYS:
+                    continue  # calibration belongs to the active hall (Admin > Halls)
                 default = self.config["settings"][k]
                 if isinstance(default, bool):
                     clean[k] = v in (True, "true", "on", "1", 1)
@@ -136,7 +218,7 @@ class Engine:
 
     def new_session(self, name: str) -> dict:
         with self.lock:
-            self.session = self.db.start_session(name, self.config["room"]["name"])
+            self.session = self._start_session(name)
             self.devices.clear()
             self.alerted.clear()
         self.emit("snapshot", self.snapshot())
@@ -156,16 +238,15 @@ class Engine:
                  payload.get("ip"), payload.get("wifi_rssi"), payload.get("uptime"),
                  payload.get("fw"), node_id),
             )
-            self.nodes[node_id] = self.db.one("SELECT * FROM nodes WHERE id=?", (node_id,))
+            self.nodes[node_id] = self.db.nodes_in_hall(self.hall["id"], node_id)[0]
         self.emit("nodes", self.node_list())
 
     def _ensure_node(self, node_id: str) -> None:
         if node_id not in self.nodes:
             # Unknown node: register it at (0,0) disabled so the admin can place it.
             log.warning("New node %s registered; set its position in Admin > Nodes", node_id)
-            self.db.execute("INSERT OR IGNORE INTO nodes(id, label, x, y, enabled) VALUES (?, ?, 0, 0, 0)",
-                            (node_id, node_id))
-            self.nodes[node_id] = self.db.one("SELECT * FROM nodes WHERE id=?", (node_id,))
+            self.db.execute("INSERT OR IGNORE INTO nodes(id, label) VALUES (?, ?)", (node_id, node_id))
+            self.nodes[node_id] = self.db.nodes_in_hall(self.hall["id"], node_id)[0]
 
     def handle_scan(self, node_id: str, payload: dict, ts: float | None = None) -> int:
         """Process one scan batch from a node. Returns the number of readings stored."""
@@ -219,7 +300,7 @@ class Engine:
     def tick(self, now: float | None = None) -> None:
         now = now or time.time()
         s = self.settings
-        room = self.config["room"]
+        room = self.room
         new_alerts = []
         device_rows, position_rows = [], []
         with self.lock:
@@ -339,7 +420,7 @@ class Engine:
 
         A device whose nearest node is clearly farther than this cannot be inside the hall.
         """
-        room = self.config["room"]
+        room = self.room
         nodes = [n for n in self.nodes.values() if n.get("enabled")]
         if not nodes:
             return 0.0
@@ -391,17 +472,22 @@ class Engine:
             self.whitelist.pop(mac, None)
 
     def upsert_node(self, node_id: str, label: str, x: float, y: float, enabled: bool) -> None:
-        self.db.execute(
-            "INSERT INTO nodes(id, label, x, y, enabled) VALUES (?,?,?,?,?) "
-            "ON CONFLICT(id) DO UPDATE SET label=excluded.label, x=excluded.x, y=excluded.y, "
-            "enabled=excluded.enabled", (node_id, label, x, y, int(enabled)))
+        """Save a board's label and where it stands in the active hall."""
         with self.lock:
-            self.nodes[node_id] = self.db.one("SELECT * FROM nodes WHERE id=?", (node_id,))
+            self.db.execute("INSERT INTO nodes(id, label) VALUES (?, ?) "
+                            "ON CONFLICT(id) DO UPDATE SET label=excluded.label", (node_id, label))
+            self.db.execute(
+                "INSERT INTO hall_nodes(hall_id, node_id, x, y, enabled) VALUES (?,?,?,?,?) "
+                "ON CONFLICT(hall_id, node_id) DO UPDATE SET x=excluded.x, y=excluded.y, "
+                "enabled=excluded.enabled", (self.hall["id"], node_id, x, y, int(enabled)))
+            self.nodes[node_id] = self.db.nodes_in_hall(self.hall["id"], node_id)[0]
         self.emit("nodes", self.node_list())
 
     def delete_node(self, node_id: str) -> None:
-        self.db.execute("DELETE FROM nodes WHERE id=?", (node_id,))
+        """Remove a board from every hall."""
         with self.lock:
+            self.db.execute("DELETE FROM hall_nodes WHERE node_id=?", (node_id,))
+            self.db.execute("DELETE FROM nodes WHERE id=?", (node_id,))
             self.nodes.pop(node_id, None)
             for d in self.devices.values():
                 d.links.pop(node_id, None)
@@ -413,8 +499,8 @@ class Engine:
             if session_id is None or session_id == self.session["id"]:
                 self.devices.clear()
                 self.alerted.clear()
-                self.session = self.db.active_session() or self.db.start_session(
-                    time.strftime("Exam %Y-%m-%d %H:%M"), self.config["room"]["name"])
+                self.session = self.db.active_session() or self._start_session(
+                    time.strftime("Exam %Y-%m-%d %H:%M"))
         self.emit("snapshot", self.snapshot())
 
     # ------------------------------------------------------------ calibration
@@ -428,9 +514,21 @@ class Engine:
             raise ValueError(f"No readings from {mac} at {node_id} in the last {seconds:.0f} s")
         mean = sum(r["rssi"] for r in rows) / len(rows)
         self.db.execute(
-            "INSERT INTO calibration_points(created_at, node_id, mac, distance, mean_rssi, samples) "
-            "VALUES (?,?,?,?,?,?)", (time.time(), node_id, mac, distance, mean, len(rows)))
+            "INSERT INTO calibration_points(created_at, node_id, mac, distance, mean_rssi, samples, hall_id) "
+            "VALUES (?,?,?,?,?,?,?)", (time.time(), node_id, mac, distance, mean, len(rows), self.hall["id"]))
         return {"node_id": node_id, "mac": mac, "distance": distance, "mean_rssi": mean, "samples": len(rows)}
+
+    def calibration_points(self) -> list[dict]:
+        return self.db.query("SELECT * FROM calibration_points WHERE hall_id=? ORDER BY created_at DESC",
+                             (self.hall["id"],))
+
+    def set_hall_model(self, rssi_at_1m: float, path_loss_n: float) -> None:
+        """Save a fitted path loss model to the active hall; it applies from the next reading."""
+        with self.lock:
+            h = self.hall
+            self._apply_hall(self.db.save_hall(clean_hall(
+                h["name"], h["width"], h["height"], rssi_at_1m, path_loss_n), h["id"]))
+        self.emit("snapshot", self.snapshot())
 
     # ------------------------------------------------------------ views
     def device_list(self, now: float | None = None) -> list[dict]:
@@ -481,7 +579,8 @@ class Engine:
 
     def snapshot(self) -> dict:
         return {
-            "room": self.config["room"],
+            "room": self.room,
+            "hall_id": self.hall["id"],
             "session": self.session,
             "settings": self.settings,
             "nodes": self.node_list(),
@@ -490,7 +589,7 @@ class Engine:
         }
 
     def heatmap(self, cell: float = 0.5, minutes: float = 30) -> dict:
-        room = self.config["room"]
+        room = self.room
         cols = max(1, int(room["width"] / cell + 0.999))
         rows = max(1, int(room["height"] / cell + 0.999))
         grid = [[0] * cols for _ in range(rows)]
