@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from typing import Callable
 
 from . import profiles
-from . import fingerprint
+from . import fingerprint, probmap
 from .db import Database, clean_hall
 from .localization import Anchor, Position, locate
 from .rssi import Kalman1D, PathLossModel, fit_exponent, proximity_band
@@ -42,6 +42,7 @@ COVERAGE_SLACK = 1.25  # allowed overshoot of the nearest-node distance for "ins
 STITCH_WINDOW_S = 15.0  # a rotated MAC joins a track that went silent at most this long ago
 STITCH_NEW_S = 10.0  # ...and is only tried while the new MAC is this young
 FINGERPRINT_ERROR_M = 1.5
+P_INSIDE_GAIN = 0.4  # smoothing of the inside probability from fix to fix
 BEACON_KEEP = 60  # beacon reports kept per (listener, beacon) pair
 AUTO_N_MIN_R2 = 0.5
 AUTO_N_WINDOW_S = 300
@@ -94,6 +95,11 @@ class DeviceState:
     mfg_type: int | None = None
     appearance: int | None = None
     near_hist: deque = field(default_factory=lambda: deque(maxlen=10))
+    last_pos: Position | None = None  # result of the last position update
+    fix_ts: float = 0.0  # ...when it was made
+    fix_nodes: int = 0  # ...and from how many nodes
+    zones: list | None = None  # method "probability": most probable zones [(name, probability)]
+    p_inside: float | None = None  # method "probability": smoothed probability of being inside the hall
 
 
 class Engine:
@@ -111,6 +117,7 @@ class Engine:
         self.hall: dict = {}
         self.fingerprints: list[dict] = []
         self.node_macs: dict[str, str] = {}  # node id -> its own BLE address, from its heartbeat
+        self.node_scans: dict[str, float] = {}  # node id -> time of its last scan message
         self.beacons: dict[tuple[str, str], deque] = {}  # (listener, beacon) -> [(ts, rssi, n)]
         self.on_settings_changed: Callable[[dict], None] | None = None
         self._stop = threading.Event()
@@ -144,6 +151,7 @@ class Engine:
         self.fingerprints = self.db.fingerprints(hall["id"])
         for d in self.devices.values():
             d.zone_tracker = None  # the grid may have changed
+            d.last_pos, d.p_inside, d.zones = None, None, None
 
     def _start_session(self, name: str) -> dict:
         return self.db.start_session(name, self.hall["name"], self.hall["id"])
@@ -293,6 +301,7 @@ class Engine:
             self._ensure_node(node_id)
             node = self.nodes[node_id]
             node.update(online=1, last_seen=now)
+            self.node_scans[node_id] = now
             sid = self.session["id"]
             for item in payload.get("devices", []):
                 try:
@@ -378,11 +387,13 @@ class Engine:
                 # stronger-than-real packets get through), so they under-estimate distance.
                 # Leave them out of the position fix when 3 or more better ones exist.
                 floor = s["node_min_rssi"] + FLOOR_MARGIN_DB
+                # Only for WLS: the survey vectors and the probability map use weak readings as they are.
                 strong = [a for a in anchors if a.rssi >= floor]
-                if len(strong) >= 3:
+                if len(strong) >= 3 and self._method() == "wls":
                     anchors = strong
-                pos = self._locate(dev, anchors, now)
-                dev.position = {**pos.__dict__, "zone": dev.zone} if pos else None
+                pos = self._position(dev, anchors, now)
+                dev.position = {**pos.__dict__, "zone": dev.zone, "p_inside": dev.p_inside,
+                                "zones": dev.zones} if pos else None
                 if pos and dev.addr_type == "random" and not dev.stitch_done:
                     self._stitch(dev, now)
 
@@ -401,6 +412,8 @@ class Engine:
                               and m <= pos.raw_y <= room["height"] - m
                               and pos.nearest_distance <= COVERAGE_SLACK * coverage)
                     close = pos.nearest_distance <= s["proximity_m"]
+                    if dev.p_inside is not None:  # the map answers "inside?" itself, for any number of nodes
+                        inside, close = dev.p_inside >= self.inside_threshold, False
                     near_now = close or inside
                     dev.near_hist.append(near_now)
                     # "Near" must hold for most of the recent ticks, not just one.
@@ -411,9 +424,12 @@ class Engine:
                     if close:
                         reasons.append(f"{pos.nearest_distance:.1f} m from {pos.nearest_node}")
                     elif inside:
-                        reasons.append("located inside the hall")
+                        reasons.append("located inside the hall"
+                                       + (f" ({dev.p_inside:.0%})" if dev.p_inside is not None else ""))
                     if dev.zone:
                         reasons.append(f"zone {dev.zone}" + (" (approximate)" if pos.approximate else ""))
+                    if dev.zones and dev.p_inside >= 0.5:
+                        reasons.append("most likely " + ", ".join(f"{z} {p:.0%}" for z, p in dev.zones))
                 persistent = dev.persistence >= s["persistence_cycles"]
                 if persistent:
                     reasons.append(f"seen in {dev.persistence} scan cycles")
@@ -460,11 +476,47 @@ class Engine:
         self.emit("devices", self.device_list(now))
         self.emit("nodes", self.node_list())
 
+    @property
+    def inside_threshold(self) -> float:
+        """P(inside) that raises an alert with the probability method: the hall's value, or from the node layout."""
+        return self.hall["min_p_inside"] or probmap.inside_threshold(
+            [(n["x"], n["y"]) for n in self.nodes.values() if n.get("enabled")], self.hall["width"], self.hall["height"])
+
+    def _method(self) -> str:
+        """Method in use: a hall set to fingerprint but without survey points falls back to WLS."""
+        m = self.hall["method"]
+        return "wls" if m == "fingerprint" and not self.fingerprints else m
+
+    def _position(self, dev: DeviceState, anchors: list[Anchor], now: float) -> Position | None:
+        """Update the position once per scan cycle, not once per tick.
+
+        Ticks run every second and scans arrive every `scan_seconds`: updating on each tick would feed the same
+        readings to the position Kalman and the zone counter several times. A node that joins updates at once.
+        """
+        if not anchors:
+            dev.last_pos, dev.zone, dev.fix_nodes, dev.p_inside, dev.zones = None, None, 0, None, None
+        elif (dev.last_pos is None or len(anchors) > dev.fix_nodes
+              or now - dev.fix_ts >= self.settings["scan_seconds"] - 0.5):
+            dev.last_pos = self._locate(dev, anchors, now)
+            dev.fix_ts, dev.fix_nodes = now, len(anchors)
+        return dev.last_pos
+
+    def _silent_nodes(self, dev: DeviceState, heard: set[str], now: float) -> list[str]:
+        """Enabled nodes that are scanning right now but did not hear this device since it is active."""
+        alive = max(10.0, 3.0 * self.settings["scan_seconds"])
+        return [nid for nid, n in self.nodes.items()
+                if n.get("enabled") and nid not in heard and now - self.node_scans.get(nid, 0.0) <= alive
+                and self.node_scans[nid] >= dev.first_seen
+                and (nid not in dev.links or dev.last_seen - dev.links[nid].last_ts > self.settings["stale_s"])]
+
     def _locate(self, dev: DeviceState, anchors: list[Anchor], now: float) -> Position | None:
         """Position of one device by the hall's method, smoothed by its Kalman filter, plus its zone."""
         h, s = self.hall, self.settings
-        pos = None
-        if h["method"] == "fingerprint" and self.fingerprints and anchors:
+        pos, noise = None, None
+        method = self._method()
+        if method == "probability":
+            pos, noise = self._locate_map(dev, anchors, now)
+        elif method == "fingerprint":
             est = fingerprint.knn_locate({a.node_id: a.rssi for a in anchors}, self.fingerprints, h["knn_k"])
             near = min(anchors, key=lambda a: a.distance)
             pos = Position(x=min(max(est[0], 0.0), h["width"]), y=min(max(est[1], 0.0), h["height"]),
@@ -491,12 +543,32 @@ class Engine:
             if dev.kf is None:
                 dev.kf = PositionKalman()
             dev.kf.sigma_a, dev.kf.sigma_m, dev.kf.reset_after_s = h["pos_q"], h["pos_r"], 3 * s["stale_s"]
-            pos.raw_x, pos.raw_y = dev.kf.update(now, pos.raw_x, pos.raw_y, pos.rms)
+            pos.raw_x, pos.raw_y = dev.kf.update(now, pos.raw_x, pos.raw_y, pos.rms if noise is None else noise)
             pos.x = min(max(pos.raw_x, 0.0), h["width"])
             pos.y = min(max(pos.raw_y, 0.0), h["height"])
             tr.update(pos.raw_x, pos.raw_y, h["width"], h["height"], rows, cols)
         dev.zone = tr.name
         return pos
+
+    def _locate_map(self, dev: DeviceState, anchors: list[Anchor], now: float) -> tuple[Position, float]:
+        """Probability map fix; returns the position and its spread (m)."""
+        h = self.hall
+        heard = {a.node_id: a.rssi for a in anchors}
+        silent = self._silent_nodes(dev, set(heard), now)
+        nodes = {nid: (float(self.nodes[nid]["x"]), float(self.nodes[nid]["y"])) for nid in [*heard, *silent]}
+        room = self.room
+        args = (heard, silent, nodes, self.model, h["width"], h["height"], self.settings["node_min_rssi"],
+                (room["zone_rows"], room["zone_cols"]))
+        fix = probmap.locate_map(*args)
+        old = dev.p_inside
+        dev.p_inside = fix.p_inside if old is None else old + P_INSIDE_GAIN * (fix.p_inside - old)
+        side = dev.p_inside >= 0.5
+        if side != (fix.p_inside >= 0.5):  # one odd fix must not throw the device over the wall
+            fix = probmap.locate_map(*args, inside_hint=side)
+        if old is not None and side != (old >= 0.5) and dev.kf:
+            dev.kf.reset()  # it really changed sides: do not drag the old position along
+        dev.zones = fix.zones
+        return fix.pos, fix.spread
 
     def _stitch(self, dev: DeviceState, now: float) -> None:
         """Join a new random MAC to a track that went silent a few seconds ago in the same zone."""
@@ -518,6 +590,9 @@ class Engine:
             dev.is_audio, dev.audio_reason = (old.is_audio or dev.is_audio), old.audio_reason or dev.audio_reason
             for nid, c in old.cycles.items():  # persistence continues across the MAC change
                 dev.cycles[nid] = deque(sorted(set(c) | set(dev.cycles[nid])), maxlen=64) if nid in dev.cycles else c
+            # Same device, same seat: go on from the old position instead of starting again.
+            dev.kf, dev.zone_tracker, dev.p_inside = old.kf, old.zone_tracker, old.p_inside
+            dev.near_hist = old.near_hist
             dev.stitch_done = True
             del self.devices[old.mac]
             log.info("MAC %s continues track %s (was %s)", dev.mac, old.track, old.mac)
@@ -692,11 +767,12 @@ class Engine:
         self.fingerprints = self.db.fingerprints(self.hall["id"])
 
     def evaluate_methods(self) -> dict:
-        """Leave-one-out comparison of WLS and fingerprinting on the survey points of the active hall."""
+        """Comparison of the three methods (fingerprinting: leave-one-out) on the survey points of the active hall."""
         h, room = self.hall, self.room
         nodes = {nid: (n["x"], n["y"]) for nid, n in self.nodes.items() if n["enabled"]}
         return fingerprint.evaluate(self.fingerprints, nodes, self.model, h["width"], h["height"],
-                                    room["zone_rows"], room["zone_cols"], h["knn_k"], h["outlier_ratio"])
+                                    room["zone_rows"], room["zone_cols"], h["knn_k"], h["outlier_ratio"],
+                                    self.settings["node_min_rssi"])
 
     # ------------------------------------------------------------ views
     def device_list(self, now: float | None = None) -> list[dict]:

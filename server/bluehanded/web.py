@@ -124,6 +124,7 @@ def create_app(engine: Engine, config: dict) -> Flask:
             nodes=engine.node_list(),
             halls=engine.hall_list(),
             hall=engine.hall,
+            inside_threshold=engine.inside_threshold,
             settings=engine.settings,
             whitelist=db.query("SELECT * FROM whitelist ORDER BY added_at DESC"),
             users=db.query("SELECT id, username, role, created_at FROM users ORDER BY username"),

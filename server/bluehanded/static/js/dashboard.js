@@ -244,6 +244,7 @@
           <dt>Profile</dt><dd>${d.is_audio ? 'Audio device: ' + BH.esc(d.audio_reason) : 'Not recognised as audio'}</dd>
           <dt>Position</dt><dd>${d.position ? `(${d.position.x.toFixed(2)} m, ${d.position.y.toFixed(2)} m) ±${d.position.error.toFixed(1)} m, ${d.position.method}` : 'unknown'}</dd>
           <dt>Zone</dt><dd>${BH.esc(d.zone || 'unknown')}${d.position && d.position.approximate ? ' (approximate: fewer than 3 nodes)' : ''}</dd>
+          ${d.position && d.position.p_inside != null ? `<dt>Inside the hall</dt><dd>${Math.round(d.position.p_inside * 100)} % sure</dd>` : ''}
           <dt>Why</dt><dd>${BH.esc(d.reasons.join('; ') || '-')}</dd>
           <dt>First seen</dt><dd>${BH.time(d.first_seen)}</dd>
         </dl>

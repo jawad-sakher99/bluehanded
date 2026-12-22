@@ -6,6 +6,7 @@ from __future__ import annotations
 import math
 
 from .localization import Anchor, locate
+from .probmap import locate_map
 from .rssi import PathLossModel
 from .tracking import zone_at
 
@@ -42,14 +43,19 @@ def wls_from_vector(rssi: dict, nodes: dict[str, tuple[float, float]], model: Pa
 
 def evaluate(points: list[dict], nodes: dict[str, tuple[float, float]], model: PathLossModel,
              width: float, height: float, rows: int, cols: int, k: int = 3,
-             outlier_ratio: float = 3.0) -> dict:
-    """Leave-one-out: each point is predicted from the others (kNN) or from its own vector (WLS)."""
+             outlier_ratio: float = 3.0, floor_dbm: float = -90.0) -> dict:
+    """Leave-one-out: each point is predicted from the others (kNN) or from its own vector (WLS, probability map)."""
     out = {"points": len(points)}
-    for name in ("fingerprint", "wls"):
+    for name in ("fingerprint", "wls", "probability"):
         errs, hits = [], 0
         for i, p in enumerate(points):
             if name == "fingerprint":
                 est = knn_locate(p["vector"], points[:i] + points[i + 1:], k)
+            elif name == "probability":
+                heard = {n: r for n, r in p["vector"].items() if n in nodes and r > MISSING_DBM}
+                silent = [n for n, r in p["vector"].items() if n in nodes and r <= MISSING_DBM]
+                fix = locate_map(heard, silent, nodes, model, width, height, floor_dbm, inside_hint=True)
+                est = (fix.pos.x, fix.pos.y) if fix else None
             else:
                 est = wls_from_vector(p["vector"], nodes, model, width, height, outlier_ratio)
             if est is None:

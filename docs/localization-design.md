@@ -80,7 +80,9 @@ Fit quality (used below): `rms = sqrt( sum w_i r_i^2 / sum w_i )`; the reported 
 
 ## 5. Smoothing over time: Kalman filter on (x, y, vx, vy)
 
-Constant-velocity model, one filter per device, time step `dt` between ticks:
+Constant-velocity model, one filter per device. The position is updated **once per scan cycle** (`scan_seconds`), or at once when
+another node starts to hear the device. It is not updated on every 1 s tick: that would count the same readings three times.
+`zone_confirm` therefore counts scans. A device that rotates its MAC (section 9) keeps its filter and zone. `dt` = time between updates:
 
 ```
 state s = [x, y, vx, vy]      s_k = F s_{k-1} + w,   F = [[1,0,dt,0],[0,1,0,dt],[0,0,1,0],[0,0,0,1]]
@@ -176,7 +178,8 @@ or earbuds that are connected and no longer advertise (some models stop advertis
 | `zone_margin_m` | hall | 0.5 | 0 to 3 |
 | `zone_confirm` | hall | 3 | 1 to 20 |
 | `knn_k` | hall | 3 | 1 to 10 |
-| `method` | hall | `wls` | `wls`, `fingerprint` |
+| `method` | hall | `wls` | `wls`, `fingerprint`, `probability` |
+| `min_p_inside` | hall | 0 (automatic, section 13) | 0 to 0.95 |
 | RSSI Kalman `q`, `r`; `stale_s` | global | 0.5, 8, 15 | (unchanged) |
 
 ## 12. Accuracy
@@ -203,3 +206,46 @@ python server/tools/bench_localization.py --baseline old_localization.py --trial
 Gaussian noise less efficiently than the mean, and only one node can be dropped before the fit becomes exact). The gain is **robustness**:
 when one link is blocked, error drops by up to 27 % (5 nodes) and zone accuracy rises by up to 13 points. More nodes help more than any
 algorithm: use 5 or more. These are simulator numbers; confirm them on the real hall (Step 8).
+
+## 13. Method `probability`: a probability map for any number of nodes
+
+WLS assumes that every device transmits like the phone used for `P0`. An earbud or a phone in a pocket is weaker, so every circle is
+too large. It also ignores the nodes that hear nothing. This method keeps the same path loss model and asks another question:
+**how likely are all these readings, and these silences, if the device were in this cell?**
+
+The hall plus 3 m around it is cut into cells `c` (0.4 m, larger in very large halls). `t` is the unknown transmit offset of the device in dB:
+
+```
+mu_i(c, t) = P0 + t - wall(c) - 10 n log10( max(||c - p_i||, 0.3) )        wall = 4 dB outside the hall, else 0
+heard node:   L_i = Student-t( (RSSI_i - mu_i) / 5 dB ; nu = 4 )
+silent node:  L_i = 0.1 + 0.9 * P( signal below node_min_rssi | mu_i )
+P(c) ~ sum over t of  prior(c) * N(t; 0, 6 dB) * product_i L_i            t = -18 ... +12 dB, step 3; prior(c) = 0.3 outside
+```
+
+- **Any number of nodes.** Nothing is dropped and there is no minimum: with few nodes the map is wide and the error circle is large.
+- **Outliers:** the heavy tails of the Student-t make one blocked link bend the map instead of deciding it.
+- **Silent** = enabled, sent a scan recently and after the device appeared, and has not heard it for `stale_s`.
+- **Result:** the mean of the inside part (or the best outside cell), the radius that holds 68 % of the probability, the three most
+  probable zones (shown in the alert and the device details) and `P(inside)`, smoothed over fixes. The position then goes through
+  sections 5 and 6, with the spread of the map as measurement noise.
+- **Alert rule:** `P(inside)` must reach `min_p_inside` (this replaces "near a node or inside the hall"). 0 = automatic from the enabled
+  nodes: 0.75 with nodes on the walls only, 0.6 with one node in the middle, 0.5 with two or more. With nodes on the walls only, a weak device inside
+  and a strong one in the corridor give nearly the same readings, so **put at least one node, better two, in the middle**.
+
+**Simulated accuracy, whole engine** (`tools/bench_engine.py --halls 10 --seed 3`, 12 x 8 m; the assumed conditions are in the header of the script).
+`main` = WLS before this branch; "alert" = share of the devices that end up suspicious:
+
+| Nodes | Mean error main / new (m) | Zone ok main / new | Alert, inside main / new | Alert, corridor main / new |
+|---|---|---|---|---|
+| 3 | 4.04 / 2.55 | 10 / 20 % | 27 / 28 % | 4 / 3 % |
+| 4 corners | 3.40 / 1.99 | 14 / 31 % | 51 / 62 % | 10 / 15 % |
+| 4, one in the middle | 3.10 / 2.30 | 17 / 26 % | 58 / 72 % | 4 / 4 % |
+| 5, one in the middle | 2.95 / 1.90 | 21 / 34 % | 54 / 79 % | 8 / 13 % |
+| 6 on the walls | 3.02 / 1.66 | 18 / 40 % | 58 / 62 % | 18 / 12 % |
+| 6, two in the middle | 2.53 / 1.78 | 24 / 33 % | 58 / 84 % | 8 / 10 % |
+| 8, two in the middle | 2.38 / 1.27 | 27 / 52 % | 62 / 82 % | 12 / 8 % |
+
+**When WLS is better:** if every device really transmits like the calibration phone (`--ideal`), WLS wins with few nodes (4 corners: 1.21 against
+1.48 m) and ties with 8. **These are simulator numbers whose conditions were assumed, and the constants above were chosen with the same simulator.**
+Record known points in the real hall (Admin > Halls > Survey) with a phone *and* an earbud: the page compares the three methods on them. On that page
+WLS and the map use the hall model; the map is also told that the point is inside the hall.

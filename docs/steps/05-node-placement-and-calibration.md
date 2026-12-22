@@ -17,6 +17,7 @@ Rules of thumb:
 
 - **Use at least 4 nodes** for a rectangular hall. With 3, positions near the edges are poor.
 - Spread them around the **perimeter**: the four corners, then add mid-wall nodes for halls longer than ~12 m.
+- With the method `probability`, put **one or two nodes in the middle** of the hall (at least 1.5 m from every wall) before adding mid-wall nodes: they separate devices in the hall from devices in the corridor.
 - Mount them at the **same height**, about 1–1.5 m (desk height to shoulder height), on walls or pillars, out of students' reach (report 7.2 "Physical Security").
 - Keep them **away from metal** (radiators, cabinets) and not directly on concrete pillars if possible.
 - Every point where a student sits should be within ~6 m of at least three nodes.

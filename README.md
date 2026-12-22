@@ -34,7 +34,7 @@ Blue-Handed can know several halls and works with one active hall at a time (the
 
 ## Localization
 
-The server turns median RSSI per scan window into distances (per-hall path loss model), a weighted least-squares position (Levenberg-Marquardt, outlier nodes dropped, any node layout), a Kalman-smoothed track and a **zone** ("Row 3, Col 2") per device. Nodes also advertise a small beacon so the server can fit the path loss exponent n (Admin → Halls → Auto-calibrate n). A hall can use fingerprinting instead (survey page with a leave-one-out comparison). Devices that do not advertise cannot be detected. See [docs/localization-design.md](docs/localization-design.md) and [Step 6](docs/steps/06-localization-and-detection.md); `server/tools/bench_localization.py` compares the old and new pipeline on simulated data.
+The server turns median RSSI per scan window into distances (per-hall path loss model), a weighted least-squares position (Levenberg-Marquardt, outlier nodes dropped, any node layout; or, per hall, a probability map for devices of unknown strength and any number of nodes), a Kalman-smoothed track and a **zone** ("Row 3, Col 2") per device. Nodes also advertise a small beacon so the server can fit the path loss exponent n (Admin → Halls → Auto-calibrate n). A hall can use fingerprinting instead (survey page with a leave-one-out comparison). Devices that do not advertise cannot be detected. See [docs/localization-design.md](docs/localization-design.md) and [Step 6](docs/steps/06-localization-and-detection.md); `server/tools/bench_localization.py` compares the old and new pipeline on simulated data.
 
 ## Quick start (no hardware needed)
 

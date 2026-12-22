@@ -29,6 +29,8 @@ Full formulas, defaults and reasons: [localization-design.md](../localization-de
 5. **Smoothing.** A Kalman filter on (x, y, vx, vy); the fit quality of each tick sets its measurement noise (`pos_q`, `pos_r` per hall).
 6. **Zones.** The hall is a grid (per hall; default cells of about 3 m). A device changes zone only when 0.5 m inside the new cell or after 3 consecutive updates. Alerts, the device list and the exports name the zone.
 
+Per hall you can also choose the **probability map** (Admin → Halls → Method: `probability`): it estimates the transmit strength of each device, uses the nodes that hear nothing, and works with any number of nodes (design section 13).
+
 Per hall you can also choose **fingerprinting** (Admin → Halls → Fingerprint survey): record the RSSI of a phone at known points, compare it with WLS by leave-one-out, and switch the method if it wins. It needs a survey of every hall.
 
 The uncertainty circle on the map is the RMS of the range residuals (at least 0.5 m).
