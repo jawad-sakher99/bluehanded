@@ -6,6 +6,11 @@ Detection and Localization of Unauthorized Wireless Devices.
 
 Blue-Handed is an anti-cheat system for exam halls. ESP32 nodes passively scan Bluetooth Low Energy (BLE) signals, and a Raspberry Pi estimates the location of suspicious devices and alerts the proctor on a web dashboard.
 
+![Dashboard in simulation mode: the exam hall map with located devices, active alerts and node status](docs/screenshots/dashboard.png)
+
+**How it works:** ESP32 nodes send signal strength (RSSI) readings over MQTT to the Raspberry Pi, which smooths them with a Kalman filter, estimates positions by multilateration and shows them live on the map.
+
+**Built with:** ESP32, C++, PlatformIO, Raspberry Pi, Python, MQTT, Flask, Socket.IO, SQLite, NumPy
 
 ## Team
 
@@ -51,6 +56,9 @@ python -m pytest                           # run the tests
 | 8 | [Field testing](docs/steps/08-field-testing.md) |
 | 9 | [Security hardening](docs/steps/09-security-hardening.md) |
 | 10 | [Final report and jury demo](docs/steps/10-final-report-and-demo.md) |
+
+<details>
+<summary><b>Bench test programs and help with flashing the ESP32</b></summary>
 
 ## Bench test programs
 
@@ -148,3 +156,5 @@ Published: hello from esp32 #0
 ```
 
 Note: `allow_anonymous true` lets any device on the network connect. It is only for testing on a private network. The final system should use a username/password and TLS.
+
+</details>
