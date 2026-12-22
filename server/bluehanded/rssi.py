@@ -79,6 +79,22 @@ def fit_path_loss(points: list[tuple[float, float]]) -> PathLossModel:
     return PathLossModel(rssi_at_1m=float(rssi0), n=float(n))
 
 
+def fit_exponent(pairs: list[tuple[float, float]]) -> tuple[float, float, float]:
+    """Fit RSSI = A - 10 n log10(D) to (distance_m, rssi) pairs. Returns (n, A, R^2).
+
+    Used with node-to-node beacons: only the slope n is meaningful for phones (A is the beacon's own level).
+    """
+    pts = [(d, r) for d, r in pairs if d > 0]
+    if len(pts) < 3 or len({round(d, 2) for d, _ in pts}) < 2:
+        raise ValueError("Need 3 or more node pairs at 2 or more different distances")
+    x = np.array([-10.0 * math.log10(d) for d, _ in pts])
+    y = np.array([r for _, r in pts])
+    n, a = np.polyfit(x, y, 1)
+    ss_tot = float(np.sum((y - y.mean()) ** 2))
+    r2 = 1.0 - float(np.sum((y - (a + n * x)) ** 2)) / ss_tot if ss_tot > 0 else 0.0
+    return float(n), float(a), r2
+
+
 def proximity_band(rssi: float) -> str:
     """Rough bands from report 4.3: -40..-60 => 0-2 m, -60..-75 => 2-5 m, below => >5 m."""
     if rssi >= -60:

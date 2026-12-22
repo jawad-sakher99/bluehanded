@@ -29,7 +29,7 @@ Open <http://localhost:5000> and log in. `--simulate` skips MQTT and feeds the e
 Run the tests:
 
 ```bash
-python -m pytest            # 33 tests: Kalman, path loss, trilateration, rules, web, Socket.IO
+python -m pytest            # 55 tests: Kalman, path loss, trilateration, rules, web, Socket.IO, halls
 ```
 
 ![Dashboard with the simulator running](../screenshots/dashboard.png)
@@ -67,15 +67,27 @@ python -m pytest            # 33 tests: Kalman, path loss, trilateration, rules,
 | Table | Holds |
 |---|---|
 | `users` | dashboard accounts (hashed passwords), role `proctor` or `admin` |
-| `sessions` | exam sessions; exactly one is active |
-| `nodes` | id, label, x, y, enabled, online, last_seen, ip, firmware |
+| `halls` | one row per hall: name, width, height, `rssi_at_1m`, `path_loss_n`; exactly one has `active = 1` |
+| `hall_nodes` | where each node stands in each hall: x, y, enabled |
+| `sessions` | exam sessions (exactly one is active); `hall_id` says which hall it ran in |
+| `nodes` | the ESP32 boards: id, label, online, last_seen, ip, firmware (the old x, y, enabled columns are only read once, by the upgrade) |
 | `devices` | one row per (session, MAC): name, audio profile, last position, suspicious |
 | `readings` | every raw and filtered RSSI with timestamp, node and distance |
 | `positions` | position history (one row per device every 5 s), used by the heatmap |
 | `alerts` | alert, reason, severity, location, verification status, verifier, note |
 | `whitelist` | invigilator devices |
 | `settings` | thresholds changed from the dashboard |
-| `calibration_points` | distance / mean RSSI pairs from Step 5 |
+| `calibration_points` | distance / mean RSSI pairs from Step 5, one set per hall (`hall_id`) |
+
+### Halls and upgrading an old database
+
+The server can know several halls but works with **one active hall**. The active hall decides the map size, the node positions and the path loss model (`rssi_at_1m`, `path_loss_n`) used for distances, positions, the heatmap and alerts. The thresholds (proximity, persistence, Kalman, ...) are the same for every hall.
+
+On every start the server checks the database (no sudo, no manual step, safe to run twice):
+
+1. New columns `hall_id` are added to `sessions` and `calibration_points` if missing.
+2. If there are no halls yet, a first hall is created from `config.toml` `[room]` (name, size) and from the current path loss values (the calibrated ones in the database win over `[settings]`). It becomes active. The existing node positions move into it, and the old sessions and calibration points are linked to it.
+3. After that `[room]` is ignored. Everything about halls is done in **Admin → Halls**, with no config edit and no restart.
 
 ## 4.5 HTTP and Socket.IO API
 
@@ -84,7 +96,8 @@ python -m pytest            # 33 tests: Kalman, path loss, trilateration, rules,
 | GET | `/` | proctor | Live dashboard |
 | GET | `/alerts` | proctor | Alert log, all sessions |
 | GET | `/device/<mac>` | proctor | Device page with RSSI history |
-| GET | `/admin` | admin | Sessions, nodes, thresholds, calibration, whitelist, users |
+| GET | `/admin` | admin | Sessions, halls, nodes, thresholds, calibration, whitelist, users |
+| POST | `/admin/halls` | admin | `action` = `create`, `save`, `activate` (`end_session=1` to end a running session), `delete` |
 | GET | `/admin/export/<session>.csv` / `.json` | admin | Export exam log |
 | GET | `/api/state` | proctor | Full snapshot (JSON) |
 | GET | `/api/device/<mac>/history` | proctor | RSSI history per node |

@@ -15,6 +15,7 @@ Once per second (tick) it:
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
 import time
@@ -23,18 +24,33 @@ from dataclasses import dataclass, field
 from typing import Callable
 
 from . import profiles
-from .db import Database
-from .localization import Anchor, locate
-from .rssi import Kalman1D, PathLossModel, proximity_band
+from . import fingerprint
+from .db import Database, clean_hall
+from .localization import Anchor, Position, locate
+from .rssi import Kalman1D, PathLossModel, fit_exponent, proximity_band
+from .tracking import (PositionKalman, ZoneTracker, same_device, zone_cell, zone_grid)
 
 log = logging.getLogger(__name__)
 
 Emit = Callable[[str, object], None]
 
-POSITION_ALPHA = 0.3  # weight of a new position fix in the smoothed position
 NEAR_MAJORITY = 0.6
 FLOOR_MARGIN_DB = 3  # readings within this many dB of node_min_rssi are not used for positioning
 COVERAGE_SLACK = 1.25  # allowed overshoot of the nearest-node distance for "inside the hall"  # fraction of the last ticks in which the device must be near
+
+
+STITCH_WINDOW_S = 15.0  # a rotated MAC joins a track that went silent at most this long ago
+STITCH_NEW_S = 10.0  # ...and is only tried while the new MAC is this young
+FINGERPRINT_ERROR_M = 1.5
+BEACON_KEEP = 60  # beacon reports kept per (listener, beacon) pair
+AUTO_N_MIN_R2 = 0.5
+AUTO_N_WINDOW_S = 300
+
+HALL_KEYS = ("rssi_at_1m", "path_loss_n")  # per-hall calibration, not global settings
+
+
+class SessionRunning(ValueError):
+    """The active exam session has data, so the hall cannot change under it."""
 
 
 def norm_mac(mac: str) -> str:
@@ -49,6 +65,7 @@ class LinkState:
     raw: int = 0
     filtered: float = 0.0
     distance: float = 0.0
+    count: int = 1  # samples behind the window median
     last_ts: float = 0.0
     history: deque = field(default_factory=lambda: deque(maxlen=120))  # (ts, raw, filtered)
 
@@ -68,7 +85,14 @@ class DeviceState:
     suspicious: bool = False
     reasons: list[str] = field(default_factory=list)
     persistence: int = 0
-    smooth: tuple[float, float] | None = None
+    kf: PositionKalman | None = None  # position Kalman filter
+    zone_tracker: ZoneTracker | None = None
+    zone: str | None = None
+    track: str = ""  # identity that survives MAC rotation (the first MAC of the track)
+    stitch_done: bool = False
+    company_id: int | None = None
+    mfg_type: int | None = None
+    appearance: int | None = None
     near_hist: deque = field(default_factory=lambda: deque(maxlen=10))
 
 
@@ -84,6 +108,10 @@ class Engine:
         self.alerted: set[str] = set()  # MACs that already have an alert this session
         self.settings: dict = {}
         self.session: dict = {}
+        self.hall: dict = {}
+        self.fingerprints: list[dict] = []
+        self.node_macs: dict[str, str] = {}  # node id -> its own BLE address, from its heartbeat
+        self.beacons: dict[tuple[str, str], deque] = {}  # (listener, beacon) -> [(ts, rssi, n)]
         self.on_settings_changed: Callable[[dict], None] | None = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -93,29 +121,117 @@ class Engine:
     # ------------------------------------------------------------------ setup
     def reload(self) -> None:
         with self.lock:
-            self.settings = self.db.get_settings(self.config["settings"])
-            for n in self.config.get("nodes", []):
-                self.db.execute(
-                    "INSERT OR IGNORE INTO nodes(id, label, x, y) VALUES (?, ?, ?, ?)",
-                    (n["id"], n.get("label", n["id"]), float(n["x"]), float(n["y"])),
-                )
-            self.nodes = {n["id"]: n for n in self.db.query("SELECT * FROM nodes")}
+            room = self.config["room"]
+            base = self.db.get_settings(self.config["settings"])
+            # Old databases: the config [room] and the calibrated model become the first hall.
+            hall = self.db.migrate_halls(
+                {"name": room["name"], "width": float(room["width"]), "height": float(room["height"]),
+                 "rssi_at_1m": base["rssi_at_1m"], "path_loss_n": base["path_loss_n"]},
+                self.config.get("nodes", []))
+            self.settings = base
+            self._apply_hall(hall)
             self.whitelist = {r["mac"]: r["label"] for r in self.db.query("SELECT * FROM whitelist")}
-            self.session = self.db.active_session() or self.db.start_session(
-                time.strftime("Exam %Y-%m-%d %H:%M"), self.config["room"]["name"])
+            self.session = self.db.active_session() or self._start_session(
+                time.strftime("Exam %Y-%m-%d %H:%M"))
             self.alerted = {r["mac"] for r in self.db.query(
                 "SELECT DISTINCT mac FROM alerts WHERE session_id = ?", (self.session["id"],))}
 
+    def _apply_hall(self, hall: dict) -> None:
+        """Make `hall` the one the engine works with: its size, node positions and path loss model."""
+        self.hall = hall
+        self.settings.update(rssi_at_1m=hall["rssi_at_1m"], path_loss_n=hall["path_loss_n"])
+        self.nodes = {n["id"]: n for n in self.db.nodes_in_hall(hall["id"])}
+        self.fingerprints = self.db.fingerprints(hall["id"])
+        for d in self.devices.values():
+            d.zone_tracker = None  # the grid may have changed
+
+    def _start_session(self, name: str) -> dict:
+        return self.db.start_session(name, self.hall["name"], self.hall["id"])
+
+    @property
+    def room(self) -> dict:
+        rows, cols = zone_grid(self.hall["width"], self.hall["height"], self.hall["zone_rows"], self.hall["zone_cols"])
+        return {"name": self.hall["name"], "width": self.hall["width"], "height": self.hall["height"],
+                "zone_rows": rows, "zone_cols": cols, "method": self.hall["method"]}
+
     @property
     def model(self) -> PathLossModel:
-        return PathLossModel(self.settings["rssi_at_1m"], self.settings["path_loss_n"])
+        return PathLossModel(self.hall["rssi_at_1m"], self.hall["path_loss_n"])
+
+    # ------------------------------------------------------------------ halls
+    def hall_list(self) -> list[dict]:
+        return self.db.list_halls()
+
+    def create_hall(self, name, width, height, rssi_at_1m, path_loss_n, **params) -> dict:
+        return self.db.save_hall(clean_hall(name, width, height, rssi_at_1m, path_loss_n, **params))
+
+    def update_hall_params(self, hall_id: int, **params) -> dict:
+        """Change only the localization parameters of a hall (see db.HALL_PARAMS)."""
+        h = self.db.get_hall(hall_id)
+        if not h:
+            raise ValueError("Hall not found")
+        return self.update_hall(hall_id, h["name"], h["width"], h["height"], h["rssi_at_1m"],
+                                h["path_loss_n"], **params)
+
+    def update_hall(self, hall_id: int, name, width, height, rssi_at_1m, path_loss_n, **params) -> dict:
+        fields = clean_hall(name, width, height, rssi_at_1m, path_loss_n, **params)
+        with self.lock:
+            if not self.db.get_hall(hall_id):
+                raise ValueError("Hall not found")
+            hall = self.db.save_hall(fields, hall_id)
+            is_active = hall_id == self.hall["id"]
+            if is_active:
+                self._apply_hall(hall)
+        if is_active:
+            self.emit("snapshot", self.snapshot())
+        return hall
+
+    def delete_hall(self, hall_id: int) -> None:
+        with self.lock:
+            self.db.delete_hall(hall_id)
+
+    def set_active_hall(self, hall_id: int, end_session: bool = False) -> dict:
+        """Switch the hall now: node positions and path loss model reload, no restart.
+
+        A session that already has data blocks the switch unless `end_session` is set; then it is
+        ended and a new session starts in the new hall. An empty session just moves to the new hall.
+        """
+        with self.lock:
+            hall = self.db.get_hall(hall_id)
+            if not hall:
+                raise ValueError("Hall not found")
+            if hall_id == self.hall["id"]:
+                return hall
+            sid = self.session["id"]
+            used = self.db.one("SELECT (SELECT COUNT(*) FROM readings WHERE session_id = ?) + "
+                               "(SELECT COUNT(*) FROM devices WHERE session_id = ?) AS n", (sid, sid))["n"]
+            if used and not end_session:
+                raise SessionRunning(
+                    f"Exam session '{self.session['name']}' is running. End it first to switch halls")
+            with self.db.write_lock:
+                self.db.conn.execute("UPDATE halls SET active = 0 WHERE active = 1")
+                self.db.conn.execute("UPDATE halls SET active = 1 WHERE id = ?", (hall_id,))
+                self.db.conn.commit()
+            self._apply_hall(self.db.get_hall(hall_id))
+            if used:
+                self.session = self._start_session(time.strftime("Exam %Y-%m-%d %H:%M"))
+            else:
+                self.db.execute("UPDATE sessions SET hall_id = ?, room = ? WHERE id = ?",
+                                (hall_id, hall["name"], sid))
+                self.session = self.db.one("SELECT * FROM sessions WHERE id = ?", (sid,))
+            self.devices.clear()
+            self.alerted.clear()
+            self.beacons.clear()
+            self._last_position_log.clear()
+        self.emit("snapshot", self.snapshot())
+        return self.hall
 
     def update_settings(self, values: dict) -> dict:
         with self.lock:
             clean = {}
             for k, v in values.items():
-                if k not in self.config["settings"]:
-                    continue
+                if k not in self.config["settings"] or k in HALL_KEYS:
+                    continue  # calibration belongs to the active hall (Admin > Halls)
                 default = self.config["settings"][k]
                 if isinstance(default, bool):
                     clean[k] = v in (True, "true", "on", "1", 1)
@@ -136,7 +252,7 @@ class Engine:
 
     def new_session(self, name: str) -> dict:
         with self.lock:
-            self.session = self.db.start_session(name, self.config["room"]["name"])
+            self.session = self._start_session(name)
             self.devices.clear()
             self.alerted.clear()
         self.emit("snapshot", self.snapshot())
@@ -149,6 +265,8 @@ class Engine:
         online = payload.get("status", "online") != "offline"
         with self.lock:
             self._ensure_node(node_id)
+            if isinstance(payload.get("ble_mac"), str):
+                self.node_macs[node_id] = norm_mac(payload["ble_mac"])
             self.db.execute(
                 "UPDATE nodes SET online=?, last_seen=?, ip=COALESCE(?, ip), wifi_rssi=COALESCE(?, wifi_rssi), "
                 "uptime_s=COALESCE(?, uptime_s), firmware=COALESCE(?, firmware) WHERE id=?",
@@ -156,16 +274,15 @@ class Engine:
                  payload.get("ip"), payload.get("wifi_rssi"), payload.get("uptime"),
                  payload.get("fw"), node_id),
             )
-            self.nodes[node_id] = self.db.one("SELECT * FROM nodes WHERE id=?", (node_id,))
+            self.nodes[node_id] = self.db.nodes_in_hall(self.hall["id"], node_id)[0]
         self.emit("nodes", self.node_list())
 
     def _ensure_node(self, node_id: str) -> None:
         if node_id not in self.nodes:
             # Unknown node: register it at (0,0) disabled so the admin can place it.
             log.warning("New node %s registered; set its position in Admin > Nodes", node_id)
-            self.db.execute("INSERT OR IGNORE INTO nodes(id, label, x, y, enabled) VALUES (?, ?, 0, 0, 0)",
-                            (node_id, node_id))
-            self.nodes[node_id] = self.db.one("SELECT * FROM nodes WHERE id=?", (node_id,))
+            self.db.execute("INSERT OR IGNORE INTO nodes(id, label) VALUES (?, ?)", (node_id, node_id))
+            self.nodes[node_id] = self.db.nodes_in_hall(self.hall["id"], node_id)[0]
 
     def handle_scan(self, node_id: str, payload: dict, ts: float | None = None) -> int:
         """Process one scan batch from a node. Returns the number of readings stored."""
@@ -183,15 +300,20 @@ class Engine:
                     raw = int(item["rssi"])
                 except (KeyError, ValueError, TypeError):
                     continue
+                if mac in self.node_macs.values():
+                    continue  # one of our own nodes (its beacon), not a student's device
                 dev = self.devices.get(mac)
                 if dev is None:
-                    dev = DeviceState(mac=mac, first_seen=now, last_seen=now)
+                    dev = DeviceState(mac=mac, first_seen=now, last_seen=now, track=mac)
                     self.devices[mac] = dev
                 dev.last_seen = now
                 if item.get("name"):
                     dev.name = str(item["name"])[:64]
                 if item.get("addr_type"):
                     dev.addr_type = str(item["addr_type"])
+                for key in ("company_id", "mfg_type", "appearance"):
+                    if isinstance(item.get(key), int):
+                        setattr(dev, key, item[key])
                 is_audio, reason = profiles.classify(
                     dev.name, item.get("uuids"), item.get("appearance"),
                     item.get("company_id"), item.get("mfg_type"))
@@ -205,9 +327,19 @@ class Engine:
                 link.filtered = link.kalman.update(raw)
                 link.distance = self.model.distance(link.filtered)
                 link.last_ts = now
+                link.count = max(1, int(item["n"])) if isinstance(item.get("n"), int) else 1
                 link.history.append((now, raw, round(link.filtered, 2)))
                 dev.cycles[node_id].append((now, seq))
                 rows.append((sid, now, node_id, mac, raw, link.filtered, link.distance))
+            for b in payload.get("beacons", []):
+                try:
+                    # Trust a beacon only if it came from that node's own address: anyone can send the payload.
+                    if self.node_macs.get(str(b["id"])) != norm_mac(str(b["mac"])):
+                        continue
+                    self.beacons.setdefault((node_id, str(b["id"])), deque(maxlen=BEACON_KEEP)).append(
+                        (now, float(b["rssi"]), max(1, int(b.get("n", 1)))))
+                except (KeyError, ValueError, TypeError):
+                    continue
             self.db.execute("UPDATE nodes SET online=1, last_seen=? WHERE id=?", (now, node_id))
         if rows:
             self.db.executemany(
@@ -219,7 +351,7 @@ class Engine:
     def tick(self, now: float | None = None) -> None:
         now = now or time.time()
         s = self.settings
-        room = self.config["room"]
+        room = self.room
         new_alerts = []
         device_rows, position_rows = [], []
         with self.lock:
@@ -230,6 +362,8 @@ class Engine:
                     n["online"] = 0
                     self.db.execute("UPDATE nodes SET online=0 WHERE id=?", (nid,))
             for mac, dev in list(self.devices.items()):
+                if mac not in self.devices:
+                    continue  # merged into another track earlier in this tick
                 # Forget devices not heard for a while (they stay in the DB).
                 if now - dev.last_seen > 5 * s["stale_s"]:
                     del self.devices[mac]
@@ -239,28 +373,18 @@ class Engine:
                     node = self.nodes.get(nid)
                     if not node or not node.get("enabled") or now - link.last_ts > s["stale_s"]:
                         continue
-                    anchors.append(Anchor(nid, node["x"], node["y"], link.distance, link.filtered))
+                    anchors.append(Anchor(nid, node["x"], node["y"], link.distance, link.filtered, link.count))
                 # Readings close to the nodes' sensitivity floor are biased (only the lucky,
                 # stronger-than-real packets get through), so they under-estimate distance.
-                # Leave them out of the position fix when better ones exist.
+                # Leave them out of the position fix when 3 or more better ones exist.
                 floor = s["node_min_rssi"] + FLOOR_MARGIN_DB
                 strong = [a for a in anchors if a.rssi >= floor]
-                if strong:
+                if len(strong) >= 3:
                     anchors = strong
-                pos = locate(anchors, room["width"], room["height"])
-                if pos:
-                    # Exponential smoothing of the position: one noisy fix should not move
-                    # a device across the room (or out of / into the hall).
-                    if dev.smooth is None:
-                        dev.smooth = (pos.raw_x, pos.raw_y)
-                    else:
-                        a = POSITION_ALPHA
-                        dev.smooth = (a * pos.raw_x + (1 - a) * dev.smooth[0],
-                                      a * pos.raw_y + (1 - a) * dev.smooth[1])
-                    pos.raw_x, pos.raw_y = dev.smooth
-                    pos.x = min(max(dev.smooth[0], 0.0), room["width"])
-                    pos.y = min(max(dev.smooth[1], 0.0), room["height"])
-                dev.position = pos.__dict__ if pos else None
+                pos = self._locate(dev, anchors, now)
+                dev.position = {**pos.__dict__, "zone": dev.zone} if pos else None
+                if pos and dev.addr_type == "random" and not dev.stitch_done:
+                    self._stitch(dev, now)
 
                 # Persistence: number of distinct scan cycles (per node) in the window.
                 window_start = now - s["persistence_window_s"]
@@ -288,25 +412,27 @@ class Engine:
                         reasons.append(f"{pos.nearest_distance:.1f} m from {pos.nearest_node}")
                     elif inside:
                         reasons.append("located inside the hall")
+                    if dev.zone:
+                        reasons.append(f"zone {dev.zone}" + (" (approximate)" if pos.approximate else ""))
                 persistent = dev.persistence >= s["persistence_cycles"]
                 if persistent:
                     reasons.append(f"seen in {dev.persistence} scan cycles")
                 if dev.is_audio:
                     reasons.append(f"audio device ({dev.audio_reason})")
-                whitelisted = mac in self.whitelist
+                whitelisted = mac in self.whitelist  # the real MAC only: a rotated MAC is not trusted
                 dev.suspicious = (near and persistent and not whitelisted
                                   and (dev.is_audio or not s["audio_only"]))
                 dev.reasons = reasons
 
-                if dev.suspicious and mac not in self.alerted:
-                    self.alerted.add(mac)
+                if dev.suspicious and dev.track not in self.alerted:
+                    self.alerted.add(dev.track)
                     best = min(dev.links.values(), key=lambda link: link.distance)
                     new_alerts.append((dev, pos, best.filtered, "; ".join(reasons)))
 
                 if pos:
                     device_rows.append((dev.name, dev.addr_type, int(dev.is_audio), dev.audio_reason,
                                         dev.last_seen, pos.x, pos.y, pos.error, pos.method,
-                                        pos.nearest_node, pos.nearest_distance, int(dev.suspicious),
+                                        pos.nearest_node, pos.nearest_distance, int(dev.suspicious), dev.zone,
                                         self.session["id"], mac, dev.first_seen))
                     if now - self._last_position_log.get(mac, 0) >= 5:
                         self._last_position_log[mac] = now
@@ -315,14 +441,14 @@ class Engine:
         if device_rows:
             self.db.executemany(
                 "INSERT INTO devices(name, addr_type, is_audio, audio_reason, last_seen, x, y, error, method, "
-                "nearest_node, nearest_distance, suspicious, session_id, mac, first_seen) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                "nearest_node, nearest_distance, suspicious, zone, session_id, mac, first_seen) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(session_id, mac) DO UPDATE SET name=COALESCE(excluded.name, name), "
                 "addr_type=excluded.addr_type, is_audio=MAX(is_audio, excluded.is_audio), "
                 "audio_reason=COALESCE(excluded.audio_reason, audio_reason), last_seen=excluded.last_seen, "
                 "x=excluded.x, y=excluded.y, error=excluded.error, method=excluded.method, "
                 "nearest_node=excluded.nearest_node, nearest_distance=excluded.nearest_distance, "
-                "suspicious=MAX(suspicious, excluded.suspicious)",
+                "suspicious=MAX(suspicious, excluded.suspicious), zone=excluded.zone",
                 device_rows)
         if position_rows:
             self.db.executemany(
@@ -334,12 +460,75 @@ class Engine:
         self.emit("devices", self.device_list(now))
         self.emit("nodes", self.node_list())
 
+    def _locate(self, dev: DeviceState, anchors: list[Anchor], now: float) -> Position | None:
+        """Position of one device by the hall's method, smoothed by its Kalman filter, plus its zone."""
+        h, s = self.hall, self.settings
+        pos = None
+        if h["method"] == "fingerprint" and self.fingerprints and anchors:
+            est = fingerprint.knn_locate({a.node_id: a.rssi for a in anchors}, self.fingerprints, h["knn_k"])
+            near = min(anchors, key=lambda a: a.distance)
+            pos = Position(x=min(max(est[0], 0.0), h["width"]), y=min(max(est[1], 0.0), h["height"]),
+                           raw_x=est[0], raw_y=est[1], error=FINGERPRINT_ERROR_M, method="fingerprint",
+                           nearest_node=near.node_id, nearest_distance=float(near.distance), rms=1.0,
+                           used=tuple(a.node_id for a in anchors))
+        else:
+            pos = locate(anchors, h["width"], h["height"], h["outlier_ratio"])
+        if pos is None:
+            dev.zone = None
+            return None
+        if dev.zone_tracker is None:
+            dev.zone_tracker = ZoneTracker()
+        tr = dev.zone_tracker
+        tr.margin_m, tr.confirm = h["zone_margin_m"], h["zone_confirm"]
+        room = self.room
+        rows, cols = room["zone_rows"], room["zone_cols"]
+        if pos.approximate:
+            # Fewer than 3 nodes: only the zone of the strongest node, no x,y smoothing.
+            if dev.kf:
+                dev.kf.reset()
+            tr.set_cell(zone_cell(pos.raw_x, pos.raw_y, h["width"], h["height"], rows, cols))
+        else:
+            if dev.kf is None:
+                dev.kf = PositionKalman()
+            dev.kf.sigma_a, dev.kf.sigma_m, dev.kf.reset_after_s = h["pos_q"], h["pos_r"], 3 * s["stale_s"]
+            pos.raw_x, pos.raw_y = dev.kf.update(now, pos.raw_x, pos.raw_y, pos.rms)
+            pos.x = min(max(pos.raw_x, 0.0), h["width"])
+            pos.y = min(max(pos.raw_y, 0.0), h["height"])
+            tr.update(pos.raw_x, pos.raw_y, h["width"], h["height"], rows, cols)
+        dev.zone = tr.name
+        return pos
+
+    def _stitch(self, dev: DeviceState, now: float) -> None:
+        """Join a new random MAC to a track that went silent a few seconds ago in the same zone."""
+        if now - dev.first_seen > STITCH_NEW_S:
+            dev.stitch_done = True
+            return
+        feats = {"name": dev.name, "company_id": dev.company_id, "mfg_type": dev.mfg_type,
+                 "appearance": dev.appearance}
+        for old in self.devices.values():
+            gap = now - old.last_seen
+            if (old is dev or old.zone != dev.zone or not 1.0 <= gap <= STITCH_WINDOW_S
+                    or old.last_seen > dev.first_seen + 2.0):
+                continue
+            if not same_device({"name": old.name, "company_id": old.company_id, "mfg_type": old.mfg_type,
+                                "appearance": old.appearance}, feats):
+                continue
+            dev.track = old.track
+            dev.first_seen = min(dev.first_seen, old.first_seen)
+            dev.is_audio, dev.audio_reason = (old.is_audio or dev.is_audio), old.audio_reason or dev.audio_reason
+            for nid, c in old.cycles.items():  # persistence continues across the MAC change
+                dev.cycles[nid] = deque(sorted(set(c) | set(dev.cycles[nid])), maxlen=64) if nid in dev.cycles else c
+            dev.stitch_done = True
+            del self.devices[old.mac]
+            log.info("MAC %s continues track %s (was %s)", dev.mac, old.track, old.mac)
+            return
+
     def _coverage_radius(self) -> float:
         """Largest distance from any point of the hall to its nearest enabled node.
 
         A device whose nearest node is clearly farther than this cannot be inside the hall.
         """
-        room = self.config["room"]
+        room = self.room
         nodes = [n for n in self.nodes.values() if n.get("enabled")]
         if not nodes:
             return 0.0
@@ -355,10 +544,10 @@ class Engine:
         severity = "high" if dev.is_audio else "medium"
         cur = self.db.execute(
             "INSERT INTO alerts(session_id, mac, name, created_at, reason, severity, x, y, nearest_node, "
-            "nearest_distance, rssi) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            "nearest_distance, rssi, zone) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
             (self.session["id"], dev.mac, dev.name, now, reason, severity,
              pos.x if pos else None, pos.y if pos else None,
-             pos.nearest_node if pos else None, pos.nearest_distance if pos else None, rssi))
+             pos.nearest_node if pos else None, pos.nearest_distance if pos else None, rssi, dev.zone))
         log.info("ALERT %s %s: %s", severity, dev.mac, reason)
         return self.db.one("SELECT * FROM alerts WHERE id=?", (cur.lastrowid,))
 
@@ -391,17 +580,22 @@ class Engine:
             self.whitelist.pop(mac, None)
 
     def upsert_node(self, node_id: str, label: str, x: float, y: float, enabled: bool) -> None:
-        self.db.execute(
-            "INSERT INTO nodes(id, label, x, y, enabled) VALUES (?,?,?,?,?) "
-            "ON CONFLICT(id) DO UPDATE SET label=excluded.label, x=excluded.x, y=excluded.y, "
-            "enabled=excluded.enabled", (node_id, label, x, y, int(enabled)))
+        """Save a board's label and where it stands in the active hall."""
         with self.lock:
-            self.nodes[node_id] = self.db.one("SELECT * FROM nodes WHERE id=?", (node_id,))
+            self.db.execute("INSERT INTO nodes(id, label) VALUES (?, ?) "
+                            "ON CONFLICT(id) DO UPDATE SET label=excluded.label", (node_id, label))
+            self.db.execute(
+                "INSERT INTO hall_nodes(hall_id, node_id, x, y, enabled) VALUES (?,?,?,?,?) "
+                "ON CONFLICT(hall_id, node_id) DO UPDATE SET x=excluded.x, y=excluded.y, "
+                "enabled=excluded.enabled", (self.hall["id"], node_id, x, y, int(enabled)))
+            self.nodes[node_id] = self.db.nodes_in_hall(self.hall["id"], node_id)[0]
         self.emit("nodes", self.node_list())
 
     def delete_node(self, node_id: str) -> None:
-        self.db.execute("DELETE FROM nodes WHERE id=?", (node_id,))
+        """Remove a board from every hall."""
         with self.lock:
+            self.db.execute("DELETE FROM hall_nodes WHERE node_id=?", (node_id,))
+            self.db.execute("DELETE FROM nodes WHERE id=?", (node_id,))
             self.nodes.pop(node_id, None)
             for d in self.devices.values():
                 d.links.pop(node_id, None)
@@ -413,8 +607,8 @@ class Engine:
             if session_id is None or session_id == self.session["id"]:
                 self.devices.clear()
                 self.alerted.clear()
-                self.session = self.db.active_session() or self.db.start_session(
-                    time.strftime("Exam %Y-%m-%d %H:%M"), self.config["room"]["name"])
+                self.session = self.db.active_session() or self._start_session(
+                    time.strftime("Exam %Y-%m-%d %H:%M"))
         self.emit("snapshot", self.snapshot())
 
     # ------------------------------------------------------------ calibration
@@ -428,9 +622,81 @@ class Engine:
             raise ValueError(f"No readings from {mac} at {node_id} in the last {seconds:.0f} s")
         mean = sum(r["rssi"] for r in rows) / len(rows)
         self.db.execute(
-            "INSERT INTO calibration_points(created_at, node_id, mac, distance, mean_rssi, samples) "
-            "VALUES (?,?,?,?,?,?)", (time.time(), node_id, mac, distance, mean, len(rows)))
+            "INSERT INTO calibration_points(created_at, node_id, mac, distance, mean_rssi, samples, hall_id) "
+            "VALUES (?,?,?,?,?,?,?)", (time.time(), node_id, mac, distance, mean, len(rows), self.hall["id"]))
         return {"node_id": node_id, "mac": mac, "distance": distance, "mean_rssi": mean, "samples": len(rows)}
+
+    def calibration_points(self) -> list[dict]:
+        return self.db.query("SELECT * FROM calibration_points WHERE hall_id=? ORDER BY created_at DESC",
+                             (self.hall["id"],))
+
+    def set_hall_model(self, rssi_at_1m: float, path_loss_n: float) -> None:
+        """Save a fitted path loss model to the active hall; it applies from the next reading."""
+        with self.lock:
+            h = self.hall
+            self._apply_hall(self.db.save_hall(clean_hall(
+                h["name"], h["width"], h["height"], rssi_at_1m, path_loss_n), h["id"]))
+        self.emit("snapshot", self.snapshot())
+
+    # ------------------------------------------------- beacons: automatic n
+    def auto_calibrate_n(self, now: float | None = None) -> dict:
+        """Fit the path loss exponent n of the active hall from node-to-node beacon RSSI (design section 8).
+
+        Saves n (not P0) to the hall if 1 <= n <= 6 and R^2 >= 0.5; otherwise raises ValueError
+        with the numbers. Returns {"n", "r2", "pairs"}.
+        """
+        now = now or time.time()
+        with self.lock:
+            pairs = []
+            for (rx, tx), reports in self.beacons.items():
+                a, b = self.nodes.get(rx), self.nodes.get(tx)
+                recent = [(r, k) for t, r, k in reports if now - t <= AUTO_N_WINDOW_S]
+                if not (a and b and a["enabled"] and b["enabled"] and recent) or rx == tx:
+                    continue
+                mean = sum(r * k for r, k in recent) / sum(k for _, k in recent)
+                if mean < self.settings["node_min_rssi"] + FLOOR_MARGIN_DB:
+                    continue  # near the receive floor only the lucky packets arrive: biased, like for devices
+                pairs.append((((a["x"] - b["x"]) ** 2 + (a["y"] - b["y"]) ** 2) ** 0.5, mean))
+            n, _, r2 = fit_exponent(pairs)
+            result = {"n": round(n, 3), "r2": round(r2, 3), "pairs": len(pairs)}
+            if not 1.0 <= n <= 6.0 or r2 < AUTO_N_MIN_R2:
+                raise ValueError(f"Not saved: n = {n:.2f}, R² = {r2:.2f}, {len(pairs)} pairs "
+                                 f"(needs 1 ≤ n ≤ 6 and R² ≥ {AUTO_N_MIN_R2}). Check node positions and wait for more beacons")
+            self.set_hall_model(self.hall["rssi_at_1m"], result["n"])
+        return result
+
+    # ------------------------------------------------- fingerprint survey
+    def record_fingerprint(self, mac: str, x: float, y: float, seconds: float = 15) -> dict:
+        """Store the mean RSSI of `mac` at every enabled node of this hall (missing = -100 dBm) at (x, y)."""
+        h = self.hall
+        if not (0 <= x <= h["width"] and 0 <= y <= h["height"]):
+            raise ValueError(f"The point must be inside the hall (0..{h['width']:g} m, 0..{h['height']:g} m)")
+        mac = norm_mac(mac)
+        rows = self.db.query("SELECT node_id, AVG(rssi) AS m FROM readings WHERE mac=? AND ts>=? GROUP BY node_id",
+                             (mac, time.time() - seconds))
+        heard = {r["node_id"]: round(r["m"], 1) for r in rows if self.nodes.get(r["node_id"], {}).get("enabled")}
+        if not heard:
+            raise ValueError(f"No readings from {mac} at the enabled nodes in the last {seconds:.0f} s")
+        vector = {nid: heard.get(nid, fingerprint.MISSING_DBM) for nid, n in self.nodes.items() if n["enabled"]}
+        self.db.execute("INSERT INTO fingerprints(hall_id, x, y, vector, created_at) VALUES (?,?,?,?,?)",
+                        (h["id"], x, y, json.dumps(vector), time.time()))
+        self.fingerprints = self.db.fingerprints(h["id"])
+        return {"vector": vector, "points": len(self.fingerprints)}
+
+    def delete_fingerprints(self, fingerprint_id: int | None = None) -> None:
+        """One point, or all points of the active hall."""
+        sql, args = "DELETE FROM fingerprints WHERE hall_id=?", [self.hall["id"]]
+        if fingerprint_id is not None:
+            sql, args = sql + " AND id=?", args + [fingerprint_id]
+        self.db.execute(sql, args)
+        self.fingerprints = self.db.fingerprints(self.hall["id"])
+
+    def evaluate_methods(self) -> dict:
+        """Leave-one-out comparison of WLS and fingerprinting on the survey points of the active hall."""
+        h, room = self.hall, self.room
+        nodes = {nid: (n["x"], n["y"]) for nid, n in self.nodes.items() if n["enabled"]}
+        return fingerprint.evaluate(self.fingerprints, nodes, self.model, h["width"], h["height"],
+                                    room["zone_rows"], room["zone_cols"], h["knn_k"], h["outlier_ratio"])
 
     # ------------------------------------------------------------ views
     def device_list(self, now: float | None = None) -> list[dict]:
@@ -450,6 +716,7 @@ class Engine:
                     "position": dev.position, "suspicious": dev.suspicious,
                     "whitelisted": dev.mac in self.whitelist,
                     "whitelist_label": self.whitelist.get(dev.mac),
+                    "zone": dev.zone, "track": dev.track,
                     "persistence": dev.persistence, "reasons": dev.reasons, "links": links,
                 })
         out.sort(key=lambda d: (not d["suspicious"], not d["is_audio"],
@@ -481,7 +748,8 @@ class Engine:
 
     def snapshot(self) -> dict:
         return {
-            "room": self.config["room"],
+            "room": self.room,
+            "hall_id": self.hall["id"],
             "session": self.session,
             "settings": self.settings,
             "nodes": self.node_list(),
@@ -490,7 +758,7 @@ class Engine:
         }
 
     def heatmap(self, cell: float = 0.5, minutes: float = 30) -> dict:
-        room = self.config["room"]
+        room = self.room
         cols = max(1, int(room["width"] / cell + 0.999))
         rows = max(1, int(room["height"] / cell + 0.999))
         grid = [[0] * cols for _ in range(rows)]

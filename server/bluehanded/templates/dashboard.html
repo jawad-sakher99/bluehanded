@@ -3,10 +3,11 @@
 <div class="dash">
   <section class="card map-card">
     <div class="card-head">
-      <h2>{{ room.name }} <small>{{ room.width }} m × {{ room.height }} m</small></h2>
+      <h2><span id="hall-name">{{ room.name }}</span> <small id="hall-size">{{ room.width }} m × {{ room.height }} m</small></h2>
       <div class="controls">
         <label><input type="checkbox" id="show-all" checked> All devices</label>
         <label><input type="checkbox" id="show-heat"> Heatmap</label>
+        <label><input type="checkbox" id="show-zones" checked> Zones</label>
         <label><input type="checkbox" id="sound" checked> Sound</label>
         <span id="conn" class="pill off">offline</span>
       </div>
@@ -19,6 +20,7 @@
       <span><i class="dot audio"></i>Audio device</span>
       <span><i class="dot normal"></i>Other device</span>
       <span><i class="dot white"></i>Whitelisted</span>
+      <span>○ approximate (fewer than 3 nodes)</span>
     </div>
   </section>
 
@@ -36,7 +38,7 @@
     <div class="card-head"><h2>Detected devices <span id="device-count" class="badge">0</span></h2></div>
     <div class="table-wrap">
       <table id="devices">
-        <thead><tr><th>Status</th><th>MAC</th><th>Name</th><th>Best RSSI</th><th>Nearest node</th><th>Position</th><th>Cycles</th><th></th></tr></thead>
+        <thead><tr><th>Status</th><th>MAC</th><th>Name</th><th>Best RSSI</th><th>Nearest node</th><th>Zone · position</th><th>Cycles</th><th></th></tr></thead>
         <tbody></tbody>
       </table>
     </div>

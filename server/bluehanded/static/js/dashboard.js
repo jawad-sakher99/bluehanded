@@ -12,7 +12,12 @@
   socket.on('disconnect', () => { $('conn').textContent = 'offline'; $('conn').className = 'pill off'; });
   socket.on('snapshot', s => {
     state.room = s.room; state.nodes = s.nodes; state.devices = s.devices; state.alerts = s.alerts;
-    renderAll();
+    state.heat = null;  // the old grid may be for another hall size
+    $('hall-name').textContent = s.room.name;
+    $('hall-size').textContent = `${s.room.width} m × ${s.room.height} m`;
+    $('top-hall').textContent = s.room.name;
+    $('top-session').textContent = s.session.name;
+    renderAll(); loadHeat();
   });
   socket.on('devices', d => { state.devices = d; renderDevices(); drawMap(); refreshDetail(); });
   socket.on('nodes', n => { state.nodes = n; renderNodes(); drawMap(); });
@@ -67,6 +72,17 @@
     for (let y = 0; y <= state.room.height; y++) { ctx.beginPath(); ctx.moveTo(g.X(0), g.Y(y)); ctx.lineTo(g.X(state.room.width), g.Y(y)); ctx.stroke(); }
     ctx.strokeStyle = css.getPropertyValue('--fg'); ctx.lineWidth = 2;
     ctx.strokeRect(g.X(0), g.Y(0), state.room.width * g.scale, state.room.height * g.scale);
+    // Zone grid (rows run from the front, columns from the left)
+    const zr = state.room.zone_rows, zc = state.room.zone_cols;
+    if ($('show-zones').checked && zr && zc) {
+      ctx.save();
+      ctx.setLineDash([4, 4]); ctx.strokeStyle = css.getPropertyValue('--muted'); ctx.lineWidth = 1;
+      for (let c = 1; c < zc; c++) { const x = state.room.width * c / zc; ctx.beginPath(); ctx.moveTo(g.X(x), g.Y(0)); ctx.lineTo(g.X(x), g.Y(state.room.height)); ctx.stroke(); }
+      for (let r = 1; r < zr; r++) { const y = state.room.height * r / zr; ctx.beginPath(); ctx.moveTo(g.X(0), g.Y(y)); ctx.lineTo(g.X(state.room.width), g.Y(y)); ctx.stroke(); }
+      ctx.setLineDash([]); ctx.fillStyle = css.getPropertyValue('--muted'); ctx.font = '10px system-ui';
+      for (let r = 0; r < zr; r++) for (let c = 0; c < zc; c++) ctx.fillText(`R${r + 1}C${c + 1}`, g.X(state.room.width * c / zc) + 3, g.Y(state.room.height * r / zr) + 11);
+      ctx.restore();
+    }
     ctx.fillStyle = css.getPropertyValue('--muted'); ctx.font = '12px system-ui';
     ctx.textAlign = 'center';
     ctx.fillText('FRONT (whiteboard)', g.X(state.room.width / 2), g.Y(0) - 12);
@@ -95,7 +111,9 @@
       ctx.fillStyle = color + '22'; ctx.strokeStyle = color + '66';
       ctx.beginPath(); ctx.arc(x, y, Math.min(d.position.error, 3) * g.scale, 0, 2 * Math.PI); ctx.fill(); ctx.stroke();
       ctx.fillStyle = color;
-      ctx.beginPath(); ctx.arc(x, y, d.suspicious ? 9 : 6, 0, 2 * Math.PI); ctx.fill();
+      ctx.beginPath(); ctx.arc(x, y, d.suspicious ? 9 : 6, 0, 2 * Math.PI);
+      if (d.position.approximate) { ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.setLineDash([3, 3]); ctx.stroke(); ctx.setLineDash([]); }
+      else ctx.fill();
       if (d.suspicious) {
         ctx.strokeStyle = color; ctx.lineWidth = 2;
         ctx.beginPath(); ctx.arc(x, y, 14 + 4 * Math.sin(Date.now() / 200), 0, 2 * Math.PI); ctx.stroke();
@@ -116,7 +134,7 @@
     if (hit) openDetail(hit.mac);
   });
   window.addEventListener('resize', drawMap);
-  ['show-all', 'show-heat'].forEach(id => $(id).addEventListener('change', () => { loadHeat(); drawMap(); }));
+  ['show-all', 'show-heat', 'show-zones'].forEach(id => $(id).addEventListener('change', () => { loadHeat(); drawMap(); }));
 
   async function loadHeat() {
     if (!$('show-heat').checked) return;
@@ -141,6 +159,7 @@
         </div>
         <div class="alert-why">${BH.esc(a.reason)}</div>
         <div class="alert-where">${a.x != null ? `Approx. (${a.x.toFixed(1)} m, ${a.y.toFixed(1)} m)` : ''}
+          ${a.zone ? ` · ${BH.esc(a.zone)}` : ''}
           ${a.nearest_node ? ` · nearest ${BH.esc(a.nearest_node)} ~${(a.nearest_distance || 0).toFixed(1)} m` : ''}
           ${a.rssi != null ? ` · ${a.rssi.toFixed(0)} dBm` : ''}</div>
         ${a.status === 'open' ? `
@@ -193,7 +212,7 @@
         <td>${BH.esc(d.name || d.whitelist_label || '')}</td>
         <td>${b ? `${b.filtered} dBm <small>(raw ${b.raw})</small>` : ''}</td>
         <td>${b ? `${BH.esc(b.node)} ~${b.distance} m` : ''}</td>
-        <td>${d.position ? `(${d.position.x.toFixed(1)}, ${d.position.y.toFixed(1)}) ±${d.position.error.toFixed(1)} m` : ''}</td>
+        <td>${d.position ? `${d.zone ? BH.esc(d.zone) + ' · ' : ''}${d.position.approximate ? '≈ ' : ''}(${d.position.x.toFixed(1)}, ${d.position.y.toFixed(1)}) ±${d.position.error.toFixed(1)} m` : ''}</td>
         <td>${d.persistence}</td>
         <td><button class="link" data-mac="${BH.esc(d.mac)}">Details</button></td></tr>`;
     }).join('');
@@ -224,6 +243,7 @@
           <dt>Name</dt><dd>${BH.esc(d.name || '(not advertised)')}</dd>
           <dt>Profile</dt><dd>${d.is_audio ? 'Audio device: ' + BH.esc(d.audio_reason) : 'Not recognised as audio'}</dd>
           <dt>Position</dt><dd>${d.position ? `(${d.position.x.toFixed(2)} m, ${d.position.y.toFixed(2)} m) ±${d.position.error.toFixed(1)} m, ${d.position.method}` : 'unknown'}</dd>
+          <dt>Zone</dt><dd>${BH.esc(d.zone || 'unknown')}${d.position && d.position.approximate ? ' (approximate: fewer than 3 nodes)' : ''}</dd>
           <dt>Why</dt><dd>${BH.esc(d.reasons.join('; ') || '-')}</dd>
           <dt>First seen</dt><dd>${BH.time(d.first_seen)}</dd>
         </dl>

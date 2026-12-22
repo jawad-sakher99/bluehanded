@@ -85,9 +85,9 @@ def test_trilateration_with_noise_is_reasonable():
 def test_fallbacks():
     a = anchors_for(2, 2)
     one = locate(a[:1], 12, 8)
-    assert one.method == "nearest-node" and (one.x, one.y) == (0, 0)
-    two = locate(a[:2], 12, 8)
-    assert two.method == "two-node" and 0 < two.x < 12 and two.y == 0
+    assert one.method == "approximate" and one.approximate and (one.x, one.y) == (0, 0)
+    two = locate(a[:2], 12, 8)  # no x,y from two circles: the strongest node, marked approximate
+    assert two.approximate and (two.x, two.y) in {(0, 0), (12, 0)}
     assert locate([], 12, 8) is None
 
 
