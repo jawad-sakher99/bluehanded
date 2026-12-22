@@ -119,7 +119,8 @@ class ScanCallbacks : public BLEAdvertisedDeviceCallbacks {
     // Another node's beacon: remember its RSSI. Anyone can advertise this payload, so it is ALSO reported
     // as a normal device below; the server drops it from the device list only if the address is a node's own.
     if (dev.haveManufacturerData()) {
-      std::string md = dev.getManufacturerData();
+      String mdRaw = dev.getManufacturerData();  // Arduino core 3.x returns String
+      std::string md(mdRaw.c_str(), mdRaw.length());
       if (md.size() > 4 && (uint8_t)md[0] == (BEACON_COMPANY & 0xFF) && (uint8_t)md[1] == (BEACON_COMPANY >> 8) &&
           md[2] == 'B' && md[3] == 'H') {
         std::string id = md.substr(4);
@@ -311,7 +312,7 @@ void startBeacon() {
   mfg += "BH";
   mfg += NODE_ID;  // keep NODE_ID under 20 characters so the advertisement fits in 31 bytes
   BLEAdvertisementData data;
-  data.setManufacturerData(mfg);
+  data.setManufacturerData(String(mfg.c_str(), mfg.length()));  // Arduino core 3.x takes String
   BLEAdvertising* adv = BLEDevice::getAdvertising();
   adv->setAdvertisementData(data);
   adv->setAdvertisementType(ADV_TYPE_NONCONN_IND);
