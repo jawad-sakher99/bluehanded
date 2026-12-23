@@ -30,7 +30,7 @@
   <p class="hint">Each point is predicted from the other points (fingerprint) or from its own RSSI with the hall's path loss model (WLS, probability map). Zone accuracy = the predicted zone is the true zone.</p>
   <table>
     <tr><th>Method</th><th>Points</th><th>Mean error (m)</th><th>Zone accuracy</th></tr>
-    {% for name, label in [('wls', 'WLS (path loss model)'), ('fingerprint', 'Fingerprint (kNN, k = ' ~ hall.knn_k ~ ')'), ('probability', 'Probability map')] %}
+    {% for name, label in [('wls', 'WLS (path loss model)'), ('fingerprint', 'Fingerprint (kNN, k = ' ~ hall.knn_k ~ ')'), ('probability', 'Probability map'), ('nearest', 'Nearest node')] %}
     {% set r = result[name] %}
     <tr><td>{{ label }}</td>{% if r %}<td>{{ r.n }}</td><td>{{ '%.2f'|format(r.mean_error_m) }}</td><td>{{ '%.0f'|format(r.zone_accuracy * 100) }} %</td>{% else %}<td colspan="3">no result</td>{% endif %}</tr>
     {% endfor %}

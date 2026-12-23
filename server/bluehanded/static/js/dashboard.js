@@ -102,11 +102,16 @@
 
     // Devices
     hitboxes = [];
+    const atTable = {};
     const showAll = $('show-all').checked;
     state.devices.forEach(d => {
       if (!d.position || !d.active) return;
       if (!showAll && !d.suspicious) return;
-      const x = g.X(d.position.x), y = g.Y(d.position.y);
+      let x = g.X(d.position.x), y = g.Y(d.position.y);
+      if (d.position.method === 'nearest') {  // all devices of a table share its position: spread them around it
+        const k = (atTable[d.position.nearest_node] = (atTable[d.position.nearest_node] ?? -1) + 1);
+        x += Math.cos(k * 2.4) * (22 + 3 * k); y += Math.sin(k * 2.4) * (22 + 3 * k);
+      }
       const color = d.whitelisted ? '#16a34a' : d.suspicious ? '#dc2626' : d.is_audio ? '#d97706' : '#64748b';
       ctx.fillStyle = color + '22'; ctx.strokeStyle = color + '66';
       ctx.beginPath(); ctx.arc(x, y, Math.min(d.position.error, 3) * g.scale, 0, 2 * Math.PI); ctx.fill(); ctx.stroke();

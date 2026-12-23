@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import threading
 import time
 from collections import defaultdict, deque
@@ -42,6 +43,7 @@ COVERAGE_SLACK = 1.25  # allowed overshoot of the nearest-node distance for "ins
 STITCH_WINDOW_S = 15.0  # a rotated MAC joins a track that went silent at most this long ago
 STITCH_NEW_S = 10.0  # ...and is only tried while the new MAC is this young
 FINGERPRINT_ERROR_M = 1.5
+NEAREST_SWITCH_DB = 4.0  # method "nearest": another node must be this much stronger to take the device over
 P_INSIDE_GAIN = 0.4  # smoothing of the inside probability from fix to fix
 BEACON_KEEP = 60  # beacon reports kept per (listener, beacon) pair
 AUTO_N_MIN_R2 = 0.5
@@ -98,6 +100,8 @@ class DeviceState:
     last_pos: Position | None = None  # result of the last position update
     fix_ts: float = 0.0  # ...when it was made
     fix_nodes: int = 0  # ...and from how many nodes
+    near_node: str | None = None  # method "nearest": the node (table) the device is at
+    near_count: int = 0  # ...and for how many updates another one has been clearly stronger
     zones: list | None = None  # method "probability": most probable zones [(name, probability)]
     p_inside: float | None = None  # method "probability": smoothed probability of being inside the hall
 
@@ -151,7 +155,7 @@ class Engine:
         self.fingerprints = self.db.fingerprints(hall["id"])
         for d in self.devices.values():
             d.zone_tracker = None  # the grid may have changed
-            d.last_pos, d.p_inside, d.zones = None, None, None
+            d.last_pos, d.p_inside, d.zones, d.near_node = None, None, None, None
 
     def _start_session(self, name: str) -> dict:
         return self.db.start_session(name, self.hall["name"], self.hall["id"])
@@ -516,6 +520,14 @@ class Engine:
         method = self._method()
         if method == "probability":
             pos, noise = self._locate_map(dev, anchors, now)
+        elif method == "nearest":
+            pos, noise = self._locate_map(dev, anchors, now)  # only for "inside the hall?"
+            if dev.p_inside >= 0.5:
+                if dev.kf:
+                    dev.kf.reset()
+                pos = self._locate_nearest(dev, anchors)
+                dev.zone = self.nodes[dev.near_node].get("label") or dev.near_node
+                return pos
         elif method == "fingerprint":
             est = fingerprint.knn_locate({a.node_id: a.rssi for a in anchors}, self.fingerprints, h["knn_k"])
             near = min(anchors, key=lambda a: a.distance)
@@ -549,6 +561,32 @@ class Engine:
             tr.update(pos.raw_x, pos.raw_y, h["width"], h["height"], rows, cols)
         dev.zone = tr.name
         return pos
+
+    def _locate_nearest(self, dev: DeviceState, anchors: list[Anchor]) -> Position:
+        """The device is at the node that hears it best (one node per table).
+
+        It moves to another node only when that one is NEAREST_SWITCH_DB stronger for `zone_confirm` updates in a row.
+        """
+        by_id = {a.node_id: a for a in anchors}
+        best = max(anchors, key=lambda a: a.rssi)
+        cur = by_id.get(dev.near_node)
+        if cur is None:
+            dev.near_node, dev.near_count = best.node_id, 0
+        elif best.rssi - cur.rssi >= NEAREST_SWITCH_DB:
+            dev.near_count += 1
+            if dev.near_count >= self.hall["zone_confirm"]:
+                dev.near_node, dev.near_count = best.node_id, 0
+        else:
+            dev.near_count = 0
+        at = by_id[dev.near_node]
+        # How sure: a 5 dB error per link makes a close second almost as likely.
+        weight = {a.node_id: math.exp((a.rssi - best.rssi) / 3.0) for a in anchors}
+        total = sum(weight.values())
+        dev.zones = [(self.nodes[i].get("label") or i, round(weight[i] / total, 3))
+                     for i in sorted(weight, key=weight.get, reverse=True)[:3]]
+        gap = min((math.hypot(a.x - at.x, a.y - at.y) for a in anchors if a is not at), default=2.0)
+        return Position(x=at.x, y=at.y, raw_x=at.x, raw_y=at.y, error=max(1.0, gap / 2), method="nearest",
+                        nearest_node=at.node_id, nearest_distance=float(at.distance), used=(at.node_id,))
 
     def _locate_map(self, dev: DeviceState, anchors: list[Anchor], now: float) -> tuple[Position, float]:
         """Probability map fix; returns the position and its spread (m)."""
@@ -592,7 +630,7 @@ class Engine:
                 dev.cycles[nid] = deque(sorted(set(c) | set(dev.cycles[nid])), maxlen=64) if nid in dev.cycles else c
             # Same device, same seat: go on from the old position instead of starting again.
             dev.kf, dev.zone_tracker, dev.p_inside = old.kf, old.zone_tracker, old.p_inside
-            dev.near_hist = old.near_hist
+            dev.near_hist, dev.near_node = old.near_hist, old.near_node
             dev.stitch_done = True
             del self.devices[old.mac]
             log.info("MAC %s continues track %s (was %s)", dev.mac, old.track, old.mac)

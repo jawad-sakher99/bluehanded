@@ -46,7 +46,7 @@ def evaluate(points: list[dict], nodes: dict[str, tuple[float, float]], model: P
              outlier_ratio: float = 3.0, floor_dbm: float = -90.0) -> dict:
     """Leave-one-out: each point is predicted from the others (kNN) or from its own vector (WLS, probability map)."""
     out = {"points": len(points)}
-    for name in ("fingerprint", "wls", "probability"):
+    for name in ("fingerprint", "wls", "probability", "nearest"):
         errs, hits = [], 0
         for i, p in enumerate(points):
             if name == "fingerprint":
@@ -56,6 +56,9 @@ def evaluate(points: list[dict], nodes: dict[str, tuple[float, float]], model: P
                 silent = [n for n, r in p["vector"].items() if n in nodes and r <= MISSING_DBM]
                 fix = locate_map(heard, silent, nodes, model, width, height, floor_dbm, inside_hint=True)
                 est = (fix.pos.x, fix.pos.y) if fix else None
+            elif name == "nearest":
+                heard = {n: r for n, r in p["vector"].items() if n in nodes and r > MISSING_DBM}
+                est = nodes[max(heard, key=heard.get)] if heard else None
             else:
                 est = wls_from_vector(p["vector"], nodes, model, width, height, outlier_ratio)
             if est is None:

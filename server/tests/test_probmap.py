@@ -8,6 +8,7 @@ import pytest
 from bluehanded.config import DEFAULTS
 from bluehanded.db import Database
 from bluehanded.engine import Engine
+from bluehanded.localization import Anchor
 from bluehanded.probmap import inside_threshold, locate_map, probability_map
 from bluehanded.rssi import PathLossModel
 from bluehanded.simulator import default_nodes
@@ -156,3 +157,31 @@ def test_hall_can_set_its_own_alert_certainty(engine):
     assert engine.inside_threshold == 0.5
     engine.update_hall_params(engine.hall["id"], min_p_inside=0.8)
     assert engine.inside_threshold == 0.8
+
+
+# ---------------------------------------------------------------- method "nearest": one node per table
+def test_nearest_puts_the_device_at_the_table_that_hears_it_best(engine):
+    engine.update_hall_params(engine.hall["id"], method="nearest")
+    engine.upsert_node("node-5", "mid left", 3.5, 4, True)
+    for i in range(8):
+        feed(engine, "aa:bb:cc:dd:ee:10", (3.9, 4.4), 1000.0 + 3 * i, i, tx=-10)
+    d = engine.device_list(1023.0)[0]
+    assert (d["position"]["x"], d["position"]["y"]) == (3.5, 4) and d["position"]["method"] == "nearest"
+    assert d["zone"] == "mid left" and d["position"]["zones"][0][0] == "mid left"
+    a = [data for ev, data in engine.events if ev == "alert"]
+    assert len(a) == 1 and "zone mid left" in a[0]["reason"]
+
+
+def test_nearest_does_not_jump_on_a_small_or_short_change(engine):
+    engine.update_hall_params(engine.hall["id"], method="nearest")
+    mac = "aa:bb:cc:dd:ee:11"
+    feed(engine, mac, (3.5, 4.2), 1000.0, 1)
+    dev = engine.devices[mac]
+    anchors = lambda a, b: [Anchor("node-5", 3.5, 4, 1, a), Anchor("node-6", 8.5, 4, 1, b)]  # noqa: E731
+    dev.near_node, dev.near_count = "node-5", 0
+    for _ in range(10):
+        assert engine._locate_nearest(dev, anchors(-60, -57)).nearest_node == "node-5"  # only 3 dB stronger
+    assert engine._locate_nearest(dev, anchors(-70, -60)).nearest_node == "node-5"  # strong, but once
+    assert engine._locate_nearest(dev, anchors(-60, -60)).nearest_node == "node-5"
+    got = [engine._locate_nearest(dev, anchors(-70, -60)).nearest_node for _ in range(3)]
+    assert got == ["node-5", "node-5", "node-6"]

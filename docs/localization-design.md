@@ -249,3 +249,13 @@ P(c) ~ sum over t of  prior(c) * N(t; 0, 6 dB) * product_i L_i            t = -1
 1.48 m) and ties with 8. **These are simulator numbers whose conditions were assumed, and the constants above were chosen with the same simulator.**
 Record known points in the real hall (Admin > Halls > Survey) with a phone *and* an earbud: the page compares the three methods on them. On that page
 WLS and the map use the hall model; the map is also told that the point is inside the hall.
+
+## 14. Method `nearest`: one node per table
+
+The device is at the node that hears it best. No distances, no path loss model: a weak earbud lowers the signal at every node by the same
+amount, so the strongest node stays the same. The zone is the label of that node (name the table there), and the three strongest nodes are
+listed with a rough share. Another node takes over only when it is 4 dB stronger for `zone_confirm` updates in a row. "Inside the
+hall?" still comes from the probability map (section 13). It cannot place a device between tables or at a table without a node.
+
+Simulated, still device within 1 m of a table that has a node (7 nodes, 9 x 10 m, single readings with 4 dB noise): right table 93 % (probability map 88 %, WLS 89 %) with
+n = 2.5; 80 % (75 %, 70 %) with n = 1.5.
