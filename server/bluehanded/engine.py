@@ -44,6 +44,8 @@ STITCH_WINDOW_S = 15.0  # a rotated MAC joins a track that went silent at most t
 STITCH_NEW_S = 10.0  # ...and is only tried while the new MAC is this young
 FINGERPRINT_ERROR_M = 1.5
 NEAREST_SWITCH_DB = 4.0  # method "nearest": another node must be this much stronger to take the device over
+JUMP_M = 1.5  # method "combined": this far from the smoothed position twice in a row = the device really moved
+SHARE_LEAD = 0.1  # ...and a new table needs this much more probability than the current one
 P_INSIDE_GAIN = 0.4  # smoothing of the inside probability from fix to fix
 BEACON_KEEP = 60  # beacon reports kept per (listener, beacon) pair
 AUTO_N_MIN_R2 = 0.5
@@ -101,6 +103,8 @@ class DeviceState:
     fix_ts: float = 0.0  # ...when it was made
     fix_nodes: int = 0  # ...and from how many nodes
     near_node: str | None = None  # method "nearest": the node (table) the device is at
+    moved: int = 0  # method "combined": updates in a row far from the smoothed position
+    shares: dict = field(default_factory=dict)  # ...and the probability of each table
     near_count: int = 0  # ...and for how many updates another one has been clearly stronger
     zones: list | None = None  # method "probability": most probable zones [(name, probability)]
     p_inside: float | None = None  # method "probability": smoothed probability of being inside the hall
@@ -520,6 +524,11 @@ class Engine:
         method = self._method()
         if method == "probability":
             pos, noise = self._locate_map(dev, anchors, now)
+        elif method == "combined":
+            pos, noise = self._locate_map(dev, anchors, now, pull=True)
+            if dev.p_inside >= 0.5:
+                self._smooth_combined(dev, pos, noise, now)
+                return pos
         elif method == "nearest":
             pos, noise = self._locate_map(dev, anchors, now)  # only for "inside the hall?"
             if dev.p_inside >= 0.5:
@@ -562,6 +571,38 @@ class Engine:
         dev.zone = tr.name
         return pos
 
+    def _smooth_combined(self, dev: DeviceState, pos: Position, noise: float, now: float) -> None:
+        """Calm while the device lies still, quick when it moves; the table name changes only for a clear reason."""
+        h = self.hall
+        if dev.kf is None:
+            dev.kf = PositionKalman()
+        kf = dev.kf
+        kf.sigma_a, kf.sigma_m, kf.reset_after_s = h["pos_q"], h["pos_r"], 3 * self.settings["stale_s"]
+        far = kf.s is not None and math.hypot(pos.raw_x - kf.s[0], pos.raw_y - kf.s[1]) > JUMP_M
+        dev.moved = dev.moved + 1 if far else 0
+        if dev.moved >= 2:
+            kf.reset()
+            dev.moved = 0
+        pos.raw_x, pos.raw_y = kf.update(now, pos.raw_x, pos.raw_y, noise)
+        pos.x, pos.y = min(max(pos.raw_x, 0.0), h["width"]), min(max(pos.raw_y, 0.0), h["height"])
+        pos.method = "combined"
+        best = max(dev.shares, key=dev.shares.get)
+        if dev.near_node not in dev.shares:
+            dev.near_node, dev.near_count = best, 0
+        elif dev.shares[best] - dev.shares[dev.near_node] >= SHARE_LEAD:
+            dev.near_count += 1
+            if dev.near_count >= 2:
+                dev.near_node, dev.near_count = best, 0
+        else:
+            dev.near_count = 0
+        label = lambda nid: self.nodes[nid].get("label") or nid  # noqa: E731
+        dev.zone = label(dev.near_node)
+        node = self.nodes[dev.near_node]
+        pos.nearest_node = dev.near_node
+        pos.nearest_distance = math.hypot(pos.raw_x - node["x"], pos.raw_y - node["y"])
+        dev.zones = [(label(i), round(dev.shares[i], 3))
+                     for i in sorted(dev.shares, key=dev.shares.get, reverse=True)[:3]]
+
     def _locate_nearest(self, dev: DeviceState, anchors: list[Anchor]) -> Position:
         """The device is at the node that hears it best (one node per table).
 
@@ -588,7 +629,8 @@ class Engine:
         return Position(x=at.x, y=at.y, raw_x=at.x, raw_y=at.y, error=max(1.0, gap / 2), method="nearest",
                         nearest_node=at.node_id, nearest_distance=float(at.distance), used=(at.node_id,))
 
-    def _locate_map(self, dev: DeviceState, anchors: list[Anchor], now: float) -> tuple[Position, float]:
+    def _locate_map(self, dev: DeviceState, anchors: list[Anchor], now: float,
+                    pull: bool = False) -> tuple[Position, float]:
         """Probability map fix; returns the position and its spread (m)."""
         h = self.hall
         heard = {a.node_id: a.rssi for a in anchors}
@@ -597,15 +639,15 @@ class Engine:
         room = self.room
         args = (heard, silent, nodes, self.model, h["width"], h["height"], self.settings["node_min_rssi"],
                 (room["zone_rows"], room["zone_cols"]))
-        fix = probmap.locate_map(*args)
+        fix = probmap.locate_map(*args, pull=pull)
         old = dev.p_inside
         dev.p_inside = fix.p_inside if old is None else old + P_INSIDE_GAIN * (fix.p_inside - old)
         side = dev.p_inside >= 0.5
         if side != (fix.p_inside >= 0.5):  # one odd fix must not throw the device over the wall
-            fix = probmap.locate_map(*args, inside_hint=side)
+            fix = probmap.locate_map(*args, inside_hint=side, pull=pull)
         if old is not None and side != (old >= 0.5) and dev.kf:
             dev.kf.reset()  # it really changed sides: do not drag the old position along
-        dev.zones = fix.zones
+        dev.zones, dev.shares = fix.zones, fix.shares
         return fix.pos, fix.spread
 
     def _stitch(self, dev: DeviceState, now: float) -> None:

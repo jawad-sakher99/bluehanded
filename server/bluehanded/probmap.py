@@ -28,6 +28,9 @@ TX_SIGMA_DB = 6.0
 LINK_SIGMA_DB = 5.0  # shadowing and leftover noise of one link after the Kalman filter
 STUDENT_NU = 4.0  # heavy tails: one blocked link bends the map a little instead of deciding it
 WALL_DB = 4.0  # a device in the corridor arrives about this much weaker (its wall is unknown: kept low)
+PULL_M = 1.5  # method "combined": how far the pull of a strong node reaches
+PULL_DB = 3.0  # ...and how fast it fades for weaker nodes
+PULL_FLOOR = 0.05  # ...so that a place far from every node stays possible
 SILENT_FLOOR = 0.1  # chance that a node misses a device for another reason than distance
 
 
@@ -36,6 +39,7 @@ class Fix:
     pos: Position
     p_inside: float  # probability that the device is inside the hall
     spread: float  # standard deviation per axis (m): measurement noise for the position Kalman
+    shares: dict  # method "combined": probability that each node is the nearest one
     zones: list  # the most probable zones: [(name, probability given that it is inside), ...]
 
 
@@ -87,6 +91,25 @@ def probability_map(heard: dict[str, float], silent: set[str] | list[str], nodes
     return p / p.sum()
 
 
+def _pull(heard: dict[str, float], nodes: dict[str, tuple[float, float]], width: float, height: float) -> np.ndarray:
+    """Soft preference for places near the nodes that hear the device best, by how strong each one is."""
+    gx, gy, _ = _grid(width, height)
+    best = max(heard.values())
+    w = {nid: math.exp((r - best) / PULL_DB) for nid, r in heard.items()}
+    total = sum(w.values())
+    g = sum(w[nid] / total * np.exp(-((gx - nodes[nid][0]) ** 2 + (gy - nodes[nid][1]) ** 2) / (2 * PULL_M**2))
+            for nid in heard)
+    return g + PULL_FLOOR
+
+
+def _shares(q: np.ndarray, nodes: dict[str, tuple[float, float]], width: float, height: float) -> dict[str, float]:
+    gx, gy, _ = _grid(width, height)
+    ids = list(nodes)
+    nearest = np.argmin([np.hypot(gx - nodes[i][0], gy - nodes[i][1]) for i in ids], axis=0)
+    mass = np.bincount(nearest, weights=q, minlength=len(ids))
+    return {i: float(m) for i, m in zip(ids, mass)}
+
+
 def _top_zones(p: np.ndarray, width: float, height: float, rows: int, cols: int, count: int = 3) -> list:
     gx, gy, inside = _grid(width, height)
     row = np.minimum(rows - 1, (gy[inside] / (height / rows)).astype(int))
@@ -98,7 +121,7 @@ def _top_zones(p: np.ndarray, width: float, height: float, rows: int, cols: int,
 
 def locate_map(heard: dict[str, float], silent, nodes: dict[str, tuple[float, float]], model: PathLossModel,
                width: float, height: float, floor_dbm: float, grid: tuple[int, int] = (1, 1),
-               inside_hint: bool | None = None) -> Fix | None:
+               inside_hint: bool | None = None, pull: bool = False) -> Fix | None:
     """Best position from the map; `grid` = zone (rows, cols). `inside_hint` forces the inside or the outside part (the engine smooths that choice)."""
     if not heard:
         return None
@@ -107,6 +130,8 @@ def locate_map(heard: dict[str, float], silent, nodes: dict[str, tuple[float, fl
     p_in = float(p[inside].sum())
     use_inside = p_in >= 0.5 if inside_hint is None else inside_hint
     q = np.where(inside == use_inside, p, 0.0)
+    if pull and use_inside:
+        q = q * _pull(heard, nodes, width, height)
     q /= q.sum()
     if use_inside:
         x, y = float(q @ gx), float(q @ gy)  # the mean has the smallest expected error
@@ -122,4 +147,5 @@ def locate_map(heard: dict[str, float], silent, nodes: dict[str, tuple[float, fl
                    error=max(0.5, radius), method="probability", nearest_node=strongest,
                    nearest_distance=near, used=tuple(heard))
     return Fix(pos, p_in, math.sqrt(float(q @ (r * r)) / 2),
+               _shares(q, nodes, width, height) if pull and use_inside else {},
                _top_zones(p, width, height, *grid))

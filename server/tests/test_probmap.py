@@ -185,3 +185,52 @@ def test_nearest_does_not_jump_on_a_small_or_short_change(engine):
     assert engine._locate_nearest(dev, anchors(-60, -60)).nearest_node == "node-5"
     got = [engine._locate_nearest(dev, anchors(-70, -60)).nearest_node for _ in range(3)]
     assert got == ["node-5", "node-5", "node-6"]
+
+
+# ---------------------------------------------------------------- method "combined": the map drawn to the strong nodes
+def combined(engine):
+    engine.update_hall_params(engine.hall["id"], method="combined", pos_q=0.05, pos_r=2)
+    engine.upsert_node("node-5", "mid left", 3.5, 4, True)
+    engine.upsert_node("node-6", "mid right", 8.5, 4, True)
+
+
+def test_combined_uses_all_nodes_for_the_point_and_names_the_table(engine):
+    combined(engine)
+    for i in range(8):
+        feed(engine, "aa:bb:cc:dd:ee:20", (4.4, 4.8), 1000.0 + 3 * i, i, tx=-8)
+    d = engine.device_list(1023.0)[0]
+    p = d["position"]
+    assert p["method"] == "combined" and d["zone"] == "mid left" and p["zones"][0][0] == "mid left"
+    assert math.dist((p["x"], p["y"]), (4.4, 4.8)) < 1.0
+    assert math.dist((p["x"], p["y"]), (3.5, 4)) > 0.2  # not stuck on the node
+
+
+def test_combined_puts_a_device_between_two_tables_between_them(engine):
+    combined(engine)
+    for i in range(8):
+        feed(engine, "aa:bb:cc:dd:ee:21", (6, 4), 1000.0 + 3 * i, i)
+    p = engine.device_list(1023.0)[0]["position"]
+    assert 5.0 < p["x"] < 7.0 and 3.0 < p["y"] < 5.0
+
+
+def test_combined_follows_a_device_that_moves_and_stays_calm_otherwise(engine):
+    combined(engine)
+    mac = "aa:bb:cc:dd:ee:22"
+    for i in range(8):
+        feed(engine, mac, (3.6, 4.2), 1000.0 + 3 * i, i)
+    before = engine.device_list(1023.0)[0]["position"]
+    feed(engine, mac, (3.6, 4.2), 1024.0, 8)
+    after = engine.device_list(1026.0)[0]["position"]
+    assert math.dist((before["x"], before["y"]), (after["x"], after["y"])) < 0.2
+    for i in range(9, 16):
+        feed(engine, mac, (8.4, 4.2), 1000.0 + 3 * i, i)
+    d = engine.device_list(1047.0)[0]
+    assert d["zone"] == "mid right" and d["position"]["x"] > 7
+
+
+def test_combined_keeps_corridor_devices_outside(engine):
+    combined(engine)
+    for i in range(10):
+        feed(engine, "aa:bb:cc:dd:ee:23", (-3, 4), 1000.0 + 3 * i, i, tx=-4)
+    d = engine.device_list(1029.0)[0]
+    assert not d["suspicious"] and d["zone"] == "Outside"

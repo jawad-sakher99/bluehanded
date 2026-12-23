@@ -259,3 +259,29 @@ hall?" still comes from the probability map (section 13). It cannot place a devi
 
 Simulated, still device within 1 m of a table that has a node (7 nodes, 9 x 10 m, single readings with 4 dB noise): right table 93 % (probability map 88 %, WLS 89 %) with
 n = 2.5; 80 % (75 %, 70 %) with n = 1.5.
+
+## 15. Method `combined`: the map drawn towards the strong nodes
+
+`nearest` names the right table but puts everything on it; the map (section 13) uses all nodes but drifts where the signal is flat. This
+method multiplies the inside part of the map with a soft pull and takes the mean:
+
+```
+w_i = exp( (RSSI_i - max RSSI) / 3 dB ), normalised        pull(c) = 0.05 + sum_i w_i exp( -||c - p_i||^2 / (2 * 1.5^2) )
+P(c) ~ map(c) * pull(c)
+```
+
+Every node counts, by how strong it is; nothing is fixed to a node, and a device between two tables is shown between them. The table name is
+the node that most of the probability is nearest to; it changes only when another one leads by 0.1 twice in a row. The point is smoothed as in
+section 5, but starts again from the new place when it is more than 1.5 m away twice in a row, so it is calm at rest and quick after a move.
+
+Simulated on the 7-node layout of the lab (9 x 10 m, devices within 0.7 m per axis of a table node, 30 devices that move once, `scan_seconds` 1):
+
+| Method | Mean error (m) | Right table | Jitter at rest (m) | Reaches a new place in (median) |
+|---|---|---|---|---|
+| `wls` | 1.15 | 90 % | 0.20 | 6 s |
+| `probability` | 1.02 | 86 % | 0.12 | 10 s |
+| `nearest` | 0.78 | 90 % | 0.01 | 6 s |
+| `combined`, RSSI Kalman q 0.5 / r 15 | 0.81 | 93 % | 0.09 | 7 s |
+| `combined`, RSSI Kalman q 1 / r 8 | 0.81 | 92 % | 0.10 | 3 s |
+
+The pull constants were chosen on the same simulator. Not verified with measured points yet.

@@ -15,7 +15,7 @@ import time
 # Per-hall localization parameters (design: docs/localization-design.md section 11):
 # name -> (SQL type, default, min, max). Text parameters list their allowed values instead of a range.
 HALL_PARAMS = {
-    "method": ("TEXT", "wls", ("wls", "fingerprint", "probability", "nearest"), None),
+    "method": ("TEXT", "wls", ("wls", "fingerprint", "probability", "nearest", "combined"), None),
     "outlier_ratio": ("REAL", 3.0, 1.5, 10.0),
     "pos_q": ("REAL", 0.3, 0.01, 5.0),
     "pos_r": ("REAL", 1.0, 0.1, 10.0),

@@ -46,15 +46,16 @@ def evaluate(points: list[dict], nodes: dict[str, tuple[float, float]], model: P
              outlier_ratio: float = 3.0, floor_dbm: float = -90.0) -> dict:
     """Leave-one-out: each point is predicted from the others (kNN) or from its own vector (WLS, probability map)."""
     out = {"points": len(points)}
-    for name in ("fingerprint", "wls", "probability", "nearest"):
+    for name in ("fingerprint", "wls", "probability", "nearest", "combined"):
         errs, hits = [], 0
         for i, p in enumerate(points):
             if name == "fingerprint":
                 est = knn_locate(p["vector"], points[:i] + points[i + 1:], k)
-            elif name == "probability":
+            elif name in ("probability", "combined"):
                 heard = {n: r for n, r in p["vector"].items() if n in nodes and r > MISSING_DBM}
                 silent = [n for n, r in p["vector"].items() if n in nodes and r <= MISSING_DBM]
-                fix = locate_map(heard, silent, nodes, model, width, height, floor_dbm, inside_hint=True)
+                fix = locate_map(heard, silent, nodes, model, width, height, floor_dbm, inside_hint=True,
+                                 pull=name == "combined")
                 est = (fix.pos.x, fix.pos.y) if fix else None
             elif name == "nearest":
                 heard = {n: r for n, r in p["vector"].items() if n in nodes and r > MISSING_DBM}
